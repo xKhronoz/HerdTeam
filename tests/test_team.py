@@ -1,5 +1,6 @@
 import argparse
 import copy
+import io
 from importlib.util import module_from_spec, spec_from_loader
 from importlib.machinery import SourceFileLoader
 import json
@@ -126,6 +127,7 @@ class WorkflowTests(unittest.TestCase):
         self.agents = SimulatedAgents()
         for p in [
             patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                                    "HERDTEAM_GITLAB_HOST": "",
                                     "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w7"}),
             patch.object(ht, "STATE", self.base / "runs"),
             patch.object(ht, "model_catalog", return_value={"gpt-6.3-astra", "gemini-4-neon-high"}),
@@ -295,7 +297,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(ht.changes(tree, team.s["base"], sha), set(files))
 
     def test_public_github_issue(self):
-        import io
         ht.git(self.repo, "remote", "add", "origin", "https://github.com/local/repo.git")
         payload = dict(html_url="https://github.com/local/repo/issues/30", title="Title", body="hello")
         with patch.object(ht.shutil, "which", return_value=None), patch(
@@ -303,6 +304,72 @@ class WorkflowTests(unittest.TestCase):
         ) as get:
             self.assertEqual(ht.issue_text(self.repo, 30)["title"], "Title")
             self.assertEqual(get.call_args.args[0].full_url, "https://api.github.com/repos/local/repo/issues/30")
+
+    def test_public_gitlab_subgroup(self):
+        ht.git(self.repo, "remote", "add", "origin", "https://gitlab.com/org/sub/project.git")
+        url = "https://gitlab.com/org/sub/project/-/issues/30"
+        payload = dict(web_url=url, iid=30, id=98317, title="Task", description=None)
+        with patch.object(ht.shutil, "which", return_value=None), patch(
+            "urllib.request.urlopen", return_value=io.BytesIO(json.dumps(payload).encode())
+        ) as get:
+            self.assertEqual(ht.issue_text(self.repo, 30), dict(source=url, title="Task", body=""))
+            self.assertEqual(get.call_args.args[0].full_url,
+                             "https://gitlab.com/api/v4/projects/org%2Fsub%2Fproject/issues/30")
+
+    def test_self_managed_requires_matching_trusted_host(self):
+        ht.git(self.repo, "remote", "add", "origin", "ssh://git@code.example.org:2222/org/sub/repo.git")
+        self.args.issue = 14
+        with patch("urllib.request.urlopen") as get, patch.object(ht, "command", wraps=ht.command) as cli:
+            with self.assertRaisesRegex(ht.Stop, "--gitlab-host"):
+                ht.launch(self.args)
+            self.args.gitlab_host = "wrong.example.org"
+            with self.assertRaisesRegex(ht.Stop, "must match"):
+                ht.launch(self.args)
+            self.assertFalse(any(c.args[0] in {"glab", "gh"} for c in cli.call_args_list))
+            get.assert_not_called()
+        self.assertFalse(ht.STATE.exists())
+        with patch.dict(os.environ, HERDTEAM_GITLAB_HOST="code.example.org"):
+            self.assertEqual(ht.project_origin(self.repo), ("gitlab", "code.example.org", "org/sub/repo"))
+            with patch.object(ht.shutil, "which", return_value=None), patch("urllib.request.urlopen") as get:
+                with self.assertRaisesRegex(ht.Stop, "Install glab"):
+                    ht.issue_text(self.repo, 14)
+                get.assert_not_called()
+
+    def test_glab_uses_only_the_approved_host_and_project(self):
+        origin = "ssh://git@code.example.org:2222/group/sub/repo.git"
+        ht.git(self.repo, "remote", "add", "origin", origin)
+        project = ht.project_origin(self.repo, "code.example.org")
+        url = "https://code.example.org/group/sub/repo/-/work_items/8"
+        response = dict(web_url=url, iid=8, title="Feature", description="Spec")
+        with patch.object(ht, "command", return_value=json.dumps(response)) as cli:
+            self.assertEqual(ht.issue_text(self.repo, 8, project), dict(source=url, title="Feature", body="Spec"))
+            cli.assert_called_once_with("glab", "api", "--hostname", "code.example.org", "--method", "GET",
+                                        "projects/group%2Fsub%2Frepo/issues/8", cwd=self.repo)
+
+    def test_reject_wrong_project_issue_or_merge_request(self):
+        project = ("gitlab", "gitlab.com", "org/repo")
+        url = "https://gitlab.com/org/repo/-/issues/5"
+        payload = dict(iid=5, web_url=url, title="Task")
+        for bad in [dict(payload, iid=6), dict(payload, web_url=url.replace("org/", "other/")),
+                    dict(payload, web_url=url.replace("issues", "merge_requests")),
+                    dict(payload, web_url=url.replace("gitlab.com", "other.example.org")),
+                    dict(payload, description=42), {}, []]:
+            with self.subTest(response=bad), patch.object(ht, "command", return_value=json.dumps(bad)):
+                with self.assertRaises(ht.Stop):
+                    ht.issue_text(self.repo, 5, project)
+        with patch.object(ht, "command", side_effect=ht.Stop("glab failed")), patch("urllib.request.urlopen") as get:
+            with self.assertRaisesRegex(ht.Stop, "glab failed"):
+                ht.issue_text(self.repo, 5, project)
+            get.assert_not_called()
+
+    def test_unknown_and_malformed_remotes_stay_local(self):
+        for url in ["", "git@gitlab.com.invalid:org/repo.git", "https://gitlab.com/org/../repo.git",
+                    "https://gitlab.com/org/repo?x=1", "https://gitlab.com/org%2Frepo", "file:///tmp/test",
+                    "git@github.com:org/sub/repo.git", "https://gitlab.com@other.example.org/org/repo.git"]:
+            with self.subTest(origin=url), patch.object(ht, "git", return_value=url):
+                self.assertEqual(ht.project_origin(self.repo), ("local", "", ""))
+        with self.assertRaisesRegex(ht.Stop, "positive"):
+            ht.issue_text(self.repo, 0)
 
     def test_demo_baseline(self):
         prompt = ht.make_demo()

@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import time
+from urllib.parse import quote
+import urllib.request
 
 HERE = Path(__file__).resolve().parent
 HOME = Path.home()
@@ -151,11 +153,12 @@ def show_roles(roles):
 
 
 def doctor(lead=None):
-    for binary in ("herdr", "codex", "agy", "git", "gh"):
+    optional = {"gh": "GitHub", "glab": "GitLab"}
+    for binary in ("herdr", "codex", "agy", "git", *optional):
         if shutil.which(binary):
             print(f"{binary:8} {command(binary, '--version').splitlines()[0]}")
         else:
-            print(binary, "missing" + (" (optional for GitHub)" if binary == "gh" else ""))
+            print(binary, "missing" + (f" (optional for {optional[binary]})" if binary in optional else ""))
     if shutil.which("herdr"):
         for line in command("herdr", "integration", "status").splitlines():
             if line.startswith(("codex:", "antigravity-cli:")):
@@ -647,29 +650,75 @@ class Team:
         print(f"Local candidate {head}\nCheckout {self.tree}\nDraft {self.root / 'pr.md'}\nNo push or PR was made.")
 
 
-def issue_text(repo, number):
-    import urllib.request
+def project_origin(repo, gitlab_host=None):
+    """Identify the forge locally. Never trust an arbitrary origin as a GitLab API host."""
+    try:
+        origin = git(repo, "remote", "get-url", "origin")
+    except Stop:
+        origin = ""
+    # Only the HTTPS port belongs to the web host. SSH often runs on a separate port.
+    match = re.fullmatch(
+        r"(?:https://(?:[^/@\s]+@)?(?P<web>[\w.-]+(?::\d+)?)/|git@(?P<scp>[\w.-]+):|"
+        r"ssh://git@(?P<ssh>[\w.-]+)(?::\d+)?/)(?P<slug>[\w.-]+(?:/[\w.-]+)+)/?",
+        origin, re.ASCII | re.IGNORECASE)
+    if match:
+        host = (match["web"] or match["scp"] or match["ssh"]).lower().removesuffix(":443")
+        slug = match["slug"].removesuffix(".git")
+        parts = slug.split("/")
+        if all(p not in {"", ".", ".."} for p in parts) and host[0].isalnum():
+            if gitlab_host:
+                require(host == gitlab_host.lower() and host != "github.com",
+                        "--gitlab-host must match the GitLab origin hostname.")
+                return "gitlab", host, slug
+            if host == "github.com" and len(parts) == 2:
+                return "github", host, slug
+            if host == "gitlab.com" or host == os.getenv("HERDTEAM_GITLAB_HOST", "").lower():
+                return "gitlab", host, slug
+    require(not gitlab_host, "--gitlab-host requires an HTTPS or SSH GitLab origin.")
+    return "local", "", ""
+
+
+def public_issue(url, cli):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "herdr-team"})
+        with urllib.request.urlopen(req, timeout=20) as response:
+            return json.loads(response.read(1_000_000))
+    except (OSError, ValueError) as e:
+        raise Stop(f"Public lookup failed. Authenticate {cli} for private issues or supply a brief.") from e
+
+
+def issue_text(repo, number, project=None):
     require(number > 0, "Expected a positive issue number")
-    origin = git(repo, "remote", "get-url", "origin")
-    m = re.fullmatch(r"(?:git@github\.com:|https://github\.com/|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?", origin)
-    require(m and all(x not in {".", ".."} for x in m[1].split("/")),
-            "Expected a GitHub.com origin. Supply a brief instead for other hosts.")
-    slug = m[1]
-    url = f"https://github.com/{slug}/issues/{number}"
-    if shutil.which("gh"):
-        data = json.loads(command("gh", "issue", "view", str(number), "--repo", "github.com/" + slug,
-                                  "--json", "title,body,url", cwd=repo))
-        require(data["url"].lower() == url.lower(), "Unexpected issue target")
+    forge, host, slug = project or project_origin(repo)
+    require(forge in {"github", "gitlab"}, "Expected a GitHub.com or GitLab.com origin. "
+            "Use --gitlab-host HOST for self-managed GitLab or supply a text brief.")
+    base = f"https://{host}/{slug}"
+    if forge == "gitlab":
+        endpoint = f"projects/{quote(slug, safe='')}/issues/{number}"
+        if shutil.which("glab"):
+            data = json.loads(command("glab", "api", "--hostname", host, "--method", "GET", endpoint, cwd=repo))
+        else:
+            require(host == "gitlab.com", "Install glab and sign in to your self-managed GitLab host.")
+            data = public_issue(f"https://gitlab.com/api/v4/{endpoint}", "glab")
+        # Newer GitLab versions can return a work item URL for an issue.
+        urls = {f"{base}/{kind}/{number}".lower() for kind in ("-/issues", "-/work_items", "issues")}
+        require(isinstance(data, dict) and data.get("iid") == number and
+                str(data.get("web_url")).lower() in urls, "Unexpected GitLab issue target")
+        url, body = data["web_url"], data.get("description")
     else:
-        try:
-            req = urllib.request.Request(f"https://api.github.com/repos/{slug}/issues/{number}",
-                                         headers={"User-Agent": "herdr-team"})
-            with urllib.request.urlopen(req, timeout=20) as r:
-                data = json.loads(r.read(1_000_000))
-        except (OSError, ValueError) as e:
-            raise Stop("Public lookup failed. Use authenticated gh for a private issue or provide its text.") from e
-        require("pull_request" not in data and data["html_url"].lower() == url.lower(), "Expected an issue on origin")
-    return dict(source=url, title=data["title"], body=data.get("body") or "")
+        url = f"{base}/issues/{number}"
+        if shutil.which("gh"):
+            data = json.loads(command("gh", "issue", "view", str(number), "--repo", "github.com/" + slug,
+                                      "--json", "title,body,url", cwd=repo))
+            field = "url"
+        else:
+            data = public_issue(f"https://api.github.com/repos/{slug}/issues/{number}", "gh")
+            field = "html_url"
+        require(isinstance(data, dict) and "pull_request" not in data and
+                str(data.get(field)).lower() == url.lower(), "Unexpected GitHub issue target")
+        body = data.get("body")
+    require(nonempty(data.get("title")) and (body is None or isinstance(body, str)), "Invalid issue content")
+    return dict(source=url, title=data["title"], body=body or "")
 
 
 def make_demo():
@@ -706,9 +755,10 @@ def launch(args):
     git(repo, "var", "GIT_COMMITTER_IDENT")
     if git(repo, "status", "--porcelain", "-uall"):
         print("Using committed HEAD only. Local edits are excluded.", flush=True)
-    task = {"prompt": args.prompt or ""}
+    project = project_origin(repo, getattr(args, "gitlab_host", None))
+    task = {"prompt": args.prompt or "", "forge": project[0]}
     if args.issue is not None:
-        task["issue"] = issue_text(repo, args.issue)
+        task["issue"] = issue_text(repo, args.issue, project)
     roles = route(read(CONFIG), model_catalog(), args.lead)
     run_id = secrets.token_hex(4)
     folder = STATE / run_id
@@ -792,7 +842,8 @@ def main():
     for action in (diag, demo, run):
         action.add_argument("--lead", choices=("codex", "agy"), help="Select a coordinator for this run")
     run.add_argument("prompt", nargs="?", help="Free text. Omit to discuss the task in the lead tab.")
-    run.add_argument("--issue", type=int, help="GitHub.com issue number on origin")
+    run.add_argument("--issue", type=int, help="GitHub issue number or GitLab project issue IID on origin")
+    run.add_argument("--gitlab-host", metavar="HOST", help="Trust this matching self-managed GitLab origin")
     run.add_argument("--approve", action="store_true", help="Pause for human approval before each stage")
     run.add_argument("--security", action="store_true", help="Require a defensive security review")
     run.add_argument("--parallel", type=int, choices=range(1, 6), default=3, help="Maximum simultaneous assignments")
