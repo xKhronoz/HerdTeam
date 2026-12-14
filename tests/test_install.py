@@ -20,6 +20,11 @@ class Installation(unittest.TestCase):
     def script(self, name, check=True):
         return subprocess.run(["sh", ROOT / name], env=self.env, check=check, text=True, capture_output=True)
 
+    def test_bundled_skill(self):
+        for name in ("SKILL.md", "agents/openai.yaml"):
+            rel = Path("skills/incremental-commits") / name
+            self.assertEqual((self.dest / rel).read_bytes(), (ROOT / rel).read_bytes())
+
     def test_uninstall_preserves_config_and_state(self):
         state = self.prefix / "state/herdr-team/run.json"
         state.parent.mkdir(parents=True)

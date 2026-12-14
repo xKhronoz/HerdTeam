@@ -14,6 +14,8 @@ fi
 mkdir -p "$prefix/share" "$prefix/bin"
 mkdir "$dest"
 cp "$src/herdteam" "$src/team.json" "$dest/"
+mkdir -p "$dest/skills"
+cp -R "$src/skills/incremental-commits" "$dest/skills/"
 chmod 700 "$dest/herdteam"
 ln -s "$dest/herdteam" "$bin"
 printf 'Installed %s\n' "$bin"

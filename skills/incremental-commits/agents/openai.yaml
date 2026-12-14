@@ -1,0 +1,4 @@
+interface:
+  display_name: "Incremental Commits"
+  short_description: "Split work into scoped, well-explained Git commits"
+  default_prompt: "Use $incremental-commits to break this work into reviewable changes and write a Conventional Commit message for each one."
