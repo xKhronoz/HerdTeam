@@ -55,7 +55,9 @@ class SimulatedAgents:
         reply = dict(sha=brief["candidate_sha"], summary="Done", status="OK")
         tree = Path(brief["checkout"])
         role = brief["role"]
-        if role == "lead":
+        if "repositories" in brief:
+            self.workspace_reply(brief, tree, reply)
+        elif role == "lead":
             plan = copy.deepcopy(PLAN)
             if brief["context"]["failure"]:
                 plan["waves"] = [[plan["waves"][0][0]]]
@@ -69,12 +71,17 @@ class SimulatedAgents:
                 content = "def greet(name): return 'Hello ' + name\n"
                 if brief["context"]["feedback"]:
                     content += "# Corrected\n"
+            elif role == "docs":
+                expected = "api.py" if brief["context"]["assignment"]["repo"] == "source" else "view.txt"
+                assert (tree / expected).exists()
+                content = "Hello world\n"
             else:
                 assert not (tree / "api.py").exists()
                 content = "Hello world\n"
             assert "commit_skill" in brief
             assert ht.git(tree, "rev-parse", "HEAD") == brief["checkout_sha"]
             subject = {"tests": "test(greeting): cover the integrated greeting",
+                       "docs": "docs(greeting): explain the salutation",
                        "backend": "feat(greeting): greet a user by name",
                        "frontend": "feat(view): display the greeting"}[role]
             more = False
@@ -113,6 +120,36 @@ class SimulatedAgents:
             reply.update(findings=[])
         ht.save(Path(brief["result_path"]), reply)
         return {"agent": {"state": "working"}}
+
+    def workspace_reply(self, brief, tree, reply):
+        role = brief["role"]
+        assert role not in ht.WRITERS
+        assert set(brief["repositories"]) == {p.name for p in tree.iterdir()}
+        for name, sha in brief["checkout_sha"].items():
+            assert ht.git(tree / name, "rev-parse", "HEAD") == sha
+            assert not (tree / name / "local only").exists()
+        if role == "lead":
+            assert "repo" in brief["expected_shape"]["waves"][0][0]
+            api, ui = copy.deepcopy(PLAN["waves"][0])
+            api["repo"], ui["repo"] = "source", "web ui"
+            wave = [api] if brief["context"]["failure"] else [api, ui]
+            reply.update(dict(PLAN, waves=[wave]))
+        elif role == "qa":
+            check = ("from pathlib import Path; from source.api import greet; "
+                     "assert greet('world') == Path('web ui/view.txt').read_text().strip()")
+            ht.command(ht.sys.executable, "-B", "-c", check, cwd=tree)
+            reply.update(coverage="Compared API output with the UI", results=[
+                dict(check="Smoke test", command=check, exit=0, evidence="passed")])
+            if self.qa == "fail-once":
+                reply.update(status="FAIL", summary="repair required")
+                self.qa = "pass"
+            elif self.qa == "bad-sha":
+                reply["sha"] = dict(reply["sha"], source="wrong")
+        elif role == "release":
+            reply["drafts"] = {name: dict(title=f"Greeting in {name}", body=f"Updated {name}")
+                               for name in brief["expected_shape"]["drafts"]}
+        else:
+            reply["findings"] = []
 
 
 class WorkflowFixture(unittest.TestCase):
@@ -155,6 +192,228 @@ class WorkflowFixture(unittest.TestCase):
             team = execute.call_args.args[0]
             self.assertEqual(check.call_count, int(team.s["auto"]))
             return team
+
+    def workspace(self):
+        os.chdir(self.base)
+        ht.git(self.repo, "remote", "add", "origin", "git@github.com:local/source.git")
+        ui = self.base / "web ui"
+        ui.mkdir()
+        ht.git(ui, "init", "-b", "main")
+        ht.git(ui, "config", "user.name", "Offline Test")
+        ht.git(ui, "config", "user.email", "offline@example.invalid")
+        ht.git(ui, "commit", "--allow-empty", "-m", "UI baseline")
+        ht.git(ui, "remote", "add", "origin", "git@gitlab.com:local/web.git")
+        (ui / "local only").write_text("keep this too")
+        return ui
+
+
+class WorkspaceTests(WorkflowFixture):
+    def setUp(self):
+        super().setUp()
+        self.ui = self.workspace()
+
+    def test_discovery_and_explicit_selection(self):
+        (self.base / "ordinary").mkdir()
+        (self.base / "ordinary/link").symlink_to(self.repo)
+        (self.base / "alias").symlink_to(self.ui)
+        with self.assertRaisesRegex(ht.Stop, "No Git repositories"):
+            ht.discover_repos(self.base / "ordinary", None)
+        ht.git(self.base, "init", ".hidden")
+        self.assertEqual(ht.discover_repos(self.base, None), [self.repo, self.ui])
+        team = self.launch_cli("run", "--repo", "web ui", "one project")
+        self.assertEqual(team.repo, self.ui)
+        self.assertIsInstance(team.s["base"], str)
+        self.assertEqual(ht.git(team.tree, "rev-parse", "HEAD"), team.s["base"])
+        for name in ("../source", "ordinary", "ordinary/link", "alias", ".", str(self.ui), "missing"):
+            with self.subTest(name=name), self.assertRaises(ht.Stop):
+                ht.discover_repos(self.base, [name])
+        with self.assertRaisesRegex(ht.Stop, "Duplicate"):
+            ht.discover_repos(self.base, ["source", "source"])
+        ht.git(self.repo, "worktree", "add", "--detach", self.base / "duplicate")
+        with self.assertRaisesRegex(ht.Stop, "Duplicate"):
+            ht.discover_repos(self.base, None)
+        self.assertEqual(ht.discover_repos(self.base, ["source", "web ui"]), [self.repo, self.ui])
+
+    def test_linked_worktree_but_no_redirected_git_marker(self):
+        linked = self.base / "linked"
+        ht.git(self.repo, "worktree", "add", "--detach", linked)
+        self.assertEqual(ht.discover_repos(self.base, ["linked", "web ui"]), [linked, self.ui])
+        redirected = self.base / "redirected"
+        redirected.mkdir()
+        (redirected / ".git").symlink_to(self.repo / ".git")
+        with self.assertRaisesRegex(ht.Stop, "Expected a Git repository"):
+            ht.discover_repos(self.base, ["redirected"])
+
+    def test_enclosing_repo_wins_and_explicit_children_override(self):
+        ht.git(self.base, "init", "-b", "main")
+        self.assertEqual(ht.discover_repos(self.base, None), [self.base])
+        self.assertEqual(ht.discover_repos(self.base, ["source", "web ui"]), [self.repo, self.ui])
+        below = self.repo / "subdirectory"
+        below.mkdir()
+        self.assertEqual(ht.discover_repos(below, None), [self.repo])
+
+    def test_preflight_does_not_leave_partial_branches(self):
+        ht.git(self.base, "init", "empty")
+        with self.assertRaises(ht.Stop):
+            ht.launch(self.args)
+        self.assertFalse(ht.STATE.exists())
+        with self.assertRaisesRegex(ht.Stop, "--issue-repo"):
+            self.launch_cli("run", "--issue", "42", "--repo", "source", "--repo", "web ui")
+        with self.assertRaisesRegex(ht.Stop, "--issue-repo"):
+            self.launch_cli("run", "--repo", "source", "--issue", "42", "--issue-repo", "web ui")
+        self.assertFalse(ht.STATE.exists())
+
+    def test_assignment_scopes_are_per_repo(self):
+        plan = copy.deepcopy(PLAN)
+        first, second = plan["waves"][0]
+        first.update(repo="source")
+        second.update(first, repo="web ui")
+        plan["waves"][1][0].update(repo="source")
+        repos = ["source", "web ui"]
+        ht.validate_plan(plan, repos)
+        for name in (None, "..", "elsewhere", "source"):
+            second["repo"] = name
+            with self.subTest(repo=name), self.assertRaises(ht.Stop):
+                ht.validate_plan(plan, repos)
+        second.update(repo="source", role="frontend")
+        with self.assertRaisesRegex(ht.Stop, "Overlapping"):
+            ht.validate_plan(plan, repos)
+
+    def test_mixed_self_managed_origin_and_github(self):
+        ht.git(self.ui, "remote", "set-url", "origin", "git@code.example.org:local/web.git")
+        team = self.launch_cli("run", "--gitlab-host", "code.example.org")
+        self.assertEqual(team.repositories, {"source": "github", "web ui": "gitlab"})
+        with self.assertRaisesRegex(ht.Stop, "must match"):
+            self.launch_cli("run", "--gitlab-host", "other.example.org")
+        with self.assertRaisesRegex(ht.Stop, "must match"):
+            self.launch_cli("run", "--gitlab-host", "code.example.org", "--issue-repo", "source",
+                            "--issue", "42")
+
+    def test_partial_candidate_setup_resumes_and_partial_lead_can_be_cleaned(self):
+        git = ht.git
+
+        def interrupt(repo, *args):
+            if repo == self.ui and args[:2] == ("worktree", "add"):
+                raise ht.Stop("interrupted")
+            return git(repo, *args)
+
+        with patch.object(ht, "git", interrupt), self.assertRaisesRegex(ht.Stop, "interrupted"):
+            ht.launch(self.args)
+        team = ht.Team(next(ht.STATE.iterdir()))
+        self.assertTrue(team.s["preparing"])
+        self.assertTrue((team.tree / "source").exists())
+        team.prepare_candidates()
+        with patch.object(ht, "git", interrupt), self.assertRaisesRegex(ht.Stop, "interrupted"):
+            team.execute()
+        self.assertTrue((team.root / "lead/source").exists())
+        self.assertFalse((team.root / "lead/web ui").exists())
+        with patch("builtins.input", return_value="abandon " + team.s["id"]):
+            ht.cleanup(ht.Team(team.root))
+        self.assertFalse((team.root / "lead").exists())
+        self.assertFalse(team.tree.exists())
+
+    def test_same_role_in_two_repos_and_incomplete_drafts(self):
+        original = self.agents.workspace_reply
+
+        def reply(brief, tree, data):
+            original(brief, tree, data)
+            if brief["role"] == "lead":
+                data["waves"].append([dict(role="docs", repo=name, task="Explain", owns=["notes.txt"])
+                                      for name in ("source", "web ui")])
+            if brief["role"] == "release":
+                del data["drafts"]["web ui"]
+
+        team = self.launch_cli("run", "--parallel", "1")
+        with patch.object(self.agents, "workspace_reply", reply), self.assertRaisesRegex(ht.Stop, "Incomplete"):
+            team.execute()
+        self.assertFalse((team.root / "drafts").exists())
+        for i, name in enumerate(team.sources, 1):
+            job = team.s["jobs"][f"r0-docs-{i}"]
+            self.assertEqual(job["repo"], name)
+            self.assertEqual((team.tree / name / "notes.txt").read_text(), "Hello world\n")
+            self.assertNotEqual(job["start"], team.s["base"][name])
+
+    def test_shared_run_with_issue_repair_resume_and_cleanup(self):
+        other = self.base / "unchanged"
+        ht.git(self.base, "clone", "--local", self.repo, other)
+        ht.git(other, "config", "user.name", "Offline Test")
+        ht.git(other, "config", "user.email", "offline@example.invalid")
+        with patch.object(ht, "issue_text", return_value={"title": "Fix greetings"}) as issue:
+            team = self.launch_cli("run", "--auto", "--issue", "42", "--issue-repo", "web ui")
+        issue.assert_called_once_with(self.ui, 42, ("gitlab", "gitlab.com", "local/web"))
+        self.agents.qa = "fail-once"
+        self.agents.multiple = True
+        team.execute()
+        s = team.s
+        self.assertEqual(set(s["candidate"]), {"source", "web ui", "unchanged"})
+        self.assertEqual(s["base"]["unchanged"], s["candidate"]["unchanged"])
+        self.assertFalse((team.root / "drafts/unchanged").exists())
+        api = team.root / "drafts/source/pr.md"
+        web = team.root / "drafts/web ui/mr.md"
+        self.assertIn("Closes #42", web.read_text())
+        self.assertNotIn("Closes", api.read_text())
+        self.assertIn(s["candidate"]["source"], api.read_text())
+        self.assertIn(s["candidate"]["web ui"], web.read_text())
+        self.assertEqual((web.parent / "title.txt").read_text().strip(), "Greeting in web ui")
+        jobs = s["jobs"]
+        self.assertNotEqual(jobs["r0-qa"]["sha"]["source"], jobs["r1-qa"]["sha"]["source"])
+        self.assertEqual(jobs["r0-qa"]["sha"]["web ui"], jobs["r1-qa"]["sha"]["web ui"])
+        for tag in ("r1-qa", "r1-review", "r1-review-codex", "r1-security", "release"):
+            self.assertEqual(jobs[tag]["sha"], s["candidate"])
+        self.assertEqual(len(jobs["r0-backend-1"]["increments"]), 2)
+        self.assertFalse((team.tree / "web ui/api.py").exists())
+        self.assertFalse((team.tree / "source/view.txt").exists())
+        self.assertEqual((self.ui / "local only").read_text(), "keep this too")
+        self.assertEqual((self.repo / "local only").read_text(), "retain me")
+        count = len(self.agents.calls)
+        ht.status(team)
+        ht.Team(team.root).execute()
+        self.assertEqual(len(self.agents.calls), count)
+        dirty = team.root / "r1-qa/web ui/extra"
+        dirty.write_text("retain")
+        with self.assertRaisesRegex(ht.Stop, "Retained changes"):
+            ht.cleanup(team)
+        self.assertTrue((team.tree / "source").is_dir())
+        dirty.unlink()
+        with patch("builtins.input", return_value=s["id"]):
+            ht.cleanup(team)
+        self.assertFalse(team.tree.exists())
+        for name, repo in team.sources.items():
+            self.assertEqual(ht.git(repo, "rev-parse", s["branch"]), s["candidate"][name])
+            self.assertEqual(ht.git(repo, "rev-parse", "HEAD"), s["base"][name])
+            self.assertNotIn(str(team.root), ht.git(repo, "worktree", "list"))
+        self.assertTrue(web.exists())
+
+    def test_stale_qa_and_resume_use_original_repository_set(self):
+        team = ht.launch(self.args)
+        self.agents.qa = "bad-sha"
+        with self.assertRaisesRegex(ht.Stop, "Wrong result SHA"):
+            team.execute()
+        self.assertFalse((team.root / "drafts").exists())
+        ht.git(self.base, "init", "added-later")
+        job = team.s["jobs"]["r0-qa"]
+        report = Path(job["result"])
+        ht.save(report, dict(ht.read(report), sha=job["sha"]))
+        resumed = ht.Team(team.root)
+        resumed.execute()
+        self.assertEqual(resumed.s["candidate"], job["sha"])
+        self.assertEqual([b["role"] for b in self.agents.briefs].count("qa"), 1)
+
+    def test_workspace_rejects_extra_and_swapped_checkouts(self):
+        team = self.launch_cli("run", "--auto")
+        lead = team.root / "lead"
+        lead.mkdir()
+        extra = lead / "unexpected"
+        extra.write_text("keep")
+        with self.assertRaisesRegex(ht.Stop, "Unexpected workspace"):
+            team.execute()
+        extra.unlink()
+        ht.git(self.ui, "worktree", "add", "--detach", lead / "source")
+        with self.assertRaisesRegex(ht.Stop, "detached worktree of this repository"):
+            team.execute()
+        self.assertFalse(self.agents.calls)
+        with self.assertRaises(ht.Stop):
+            ht.cleanup_plan(team)
 
 
 class WorkflowTests(WorkflowFixture):
@@ -738,6 +997,24 @@ class DesktopTests(WorkflowFixture):
                 return json.dumps(dict(status="idle", started=True, turn=1))
         self.assertNotIn(args[0], ("herdr", "herdr-app", "hc", "herdr-core"))
         return self.command(*args, **kwargs)
+
+    def test_gui_workspace_selection_and_cleanup(self):
+        self.workspace()
+        ht.git(self.base, "init", "unselected")
+        team = self.launch_cli("run", "--repo", "source", "--repo", "web ui", "--auto", "greet")
+        team.execute()
+        self.assertEqual(set(team.sources), {"source", "web ui"})
+        self.assertEqual(self.launches[0]["folder"], str(team.root / "lead"))
+        for launch in self.launches:
+            if "--settings" in launch["argv"]:
+                settings = json.loads(launch["argv"][launch["argv"].index("--settings") + 1])
+                self.assertEqual(settings["trustedWorkspaces"], [launch["folder"]])
+        with self.assertRaisesRegex(ht.Stop, "Close these Herdr desktop tabs"):
+            ht.cleanup(team, dry_run=True)
+        self.terms.clear()
+        with patch("builtins.input", return_value=team.s["id"]):
+            ht.cleanup(team)
+        self.assertFalse(team.tree.exists())
 
     def test_gui_demo_launches_both_clis_and_reuses_idle_lead(self):
         self.agents.qa = "fail-once"
