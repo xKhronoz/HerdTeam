@@ -2,7 +2,7 @@
 
 Give one lead a prompt or GitHub issue. HerdTeam coordinates OpenAI Codex and Google Antigravity in Herdr, runs independent assignments in separate Git worktrees, and produces a local feature branch and a pull request draft.
 
-[Full guide](docs/Herdr-Team-Guide.md) · [Agent and model configuration](team.json) · [Original setup bundle](dist/herdr-team.zip)
+[Full guide](docs/Herdr-Team-Guide.md) · [Agent and model configuration](team.json)
 
 ## Install on macOS
 

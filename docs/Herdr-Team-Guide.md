@@ -6,7 +6,7 @@ The target is a **local feature branch with an evidence-backed PR description**.
 
 ## First run on macOS
 
-From the unpacked `herdr-team` folder, run the following in Terminal.
+From the root of your HerdTeam checkout, run these commands in Terminal.
 
 ```sh
 sh install.sh
@@ -24,7 +24,7 @@ The demo creates a tiny Python project with no remote, asks Codex to fix blank g
 
 The original shell is the supervisor. Look for the tab ending in `-lead` to talk with the lead. Keep the supervisor running. The other tabs open in the background. Use Herdr to inspect any tab asking for trust, sign-in, permission or a decision. A CLI may prompt for each new worktree. Only trust repositories and actions you recognize.
 
-Requirements are Python 3.10+, Git with an author identity for your own projects, Herdr with `agent start` support for `codex` and `agy`, and both signed-in CLIs on the shell PATH. The installer copies the launcher and team configuration to `~/.local/share/herdr-team` and links `~/.local/bin/herdteam`. It refuses to overwrite existing files and leaves your shell and provider settings alone. If necessary use `~/.local/bin/herdteam` directly. You can also run the unpacked launcher by absolute path without installing.
+Requirements are Python 3.10+, Git with an author identity for your own projects, Herdr with `agent start` support for `codex` and `agy`, and both signed-in CLIs on the shell PATH. The installer copies the launcher and team configuration to `~/.local/share/herdr-team` and links `~/.local/bin/herdteam`. It refuses to overwrite existing files and leaves your shell and provider settings alone. If necessary use `~/.local/bin/herdteam` directly. You can also run the launcher in your checkout by absolute path without installing.
 
 ## Everyday commands
 
@@ -111,7 +111,7 @@ Reports, briefs, the candidate worktree and `run.json` live under `~/.local/stat
 
 Use only repositories whose code, hooks, configuration, and tests you trust. Both providers can receive task details, issue text and repository context. Keep secrets and production data out. Worktrees separate ordinary edits but share Git metadata and the local machine. The launcher requests normal Codex workspace restrictions and Antigravity's terminal sandbox. Availability depends on the provider and host. Reviewer write restrictions are instructions plus clean-checkout checks. They are not an OS security boundary. No auto-approval bypass flag is passed.
 
-The included tests use real Git with simulated agent responses and simulated issue data. Run them from this unpacked directory with `python3 -B -m unittest discover -s tests -v`. They do not consume provider quota. The separate `herdteam demo` is the live integration test.
+The included tests use real Git with simulated agent responses and simulated issue data. Run them from the repository root with `python3 -B -m unittest discover -s tests -v`. They do not consume provider quota. The separate `herdteam demo` is the live integration test.
 
 ## References
 
