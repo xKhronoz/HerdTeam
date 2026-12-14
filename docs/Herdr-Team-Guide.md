@@ -26,6 +26,23 @@ The original shell is the supervisor. Look for the tab ending in `-lead` to talk
 
 Requirements are Python 3.10+, Git with an author identity for your own projects, Herdr with `agent start` support for `codex` and `agy`, and both signed-in CLIs on the shell PATH. The installer copies the launcher and team configuration to `~/.local/share/herdr-team` and links `~/.local/bin/herdteam`. It refuses to overwrite existing files and leaves your shell and provider settings alone. If necessary use `~/.local/bin/herdteam` directly. You can also run the launcher in your checkout by absolute path without installing.
 
+## Uninstall or upgrade
+
+1. Finish active runs and close the corresponding agent tabs. To remove a completed run's clean worktrees, run `herdteam cleanup RUN_ID` before uninstalling. Inspect incomplete or dirty worktrees manually.
+2. Run the following from the HerdTeam source checkout. Use the latest checkout if your original copy predates the uninstaller.
+
+```sh
+sh uninstall.sh
+```
+
+For a custom prefix, use the same absolute path used for installation, for example `HERDTEAM_PREFIX="$HOME/tools" sh uninstall.sh`.
+
+The script verifies the launcher symlink before unlinking it. It moves the installed files and configuration to a private backup directory under the prefix's `share` folder and prints the location. A missing or unrelated launcher alongside an existing installation stops the script. Inspect the paths before changing anything manually.
+
+The source checkout, custom configuration outside the install directory, Herdr integrations, user skills and project branches stay in place. The script preserves the run directory (`~/.local/state/herdr-team` or `HERDTEAM_HOME`). It can contain registered Git worktrees and uncommitted work. Keep it until you have reviewed the runs and removed worktrees through Git or HerdTeam.
+
+To upgrade, update the source checkout with `git pull --ff-only`, uninstall the old copy, run `sh install.sh` with the same prefix and then run `herdteam doctor`. Reapply any custom role settings from the backup. Remove the backup manually once you have confirmed the new installation works.
+
 ## Everyday commands
 
 In Herdr, change into your local repository. Start from the commit you want to build on. The team reads the committed HEAD, excluding staged and unstaged local edits. The source checkout stays on its original branch.

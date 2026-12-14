@@ -18,6 +18,12 @@ herdr
 
 In a shell inside Herdr, run `herdteam demo` for a live trial in a fresh local repository. It uses both providers and consumes model quota.
 
+## Uninstall or upgrade
+
+Finish active runs first. From the cloned repository, run `sh uninstall.sh`. For a custom install, use the same `HERDTEAM_PREFIX` you used at setup. The uninstaller removes the launcher, backs up the installation including your configuration, and leaves project branches, worktrees and reports intact.
+
+To upgrade, pull the latest version, uninstall the old copy and run `sh install.sh` again. See the [uninstall guide](docs/Herdr-Team-Guide.md#uninstall-or-upgrade) for cleanup and configuration details.
+
 ## Work in any local repository
 
 Change into your project in Herdr. Choose one command per task.
