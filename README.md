@@ -6,13 +6,13 @@ Give one lead a prompt, a GitHub issue or a GitLab issue. HerdTeam coordinates O
 
 ## Requirements
 
-Install these tools separately and make sure your shell can find them on `PATH`. HerdTeam requires **both agent CLIs** for live runs, regardless of which one leads.
+Choose **one Herdr runtime**. Install both agent CLIs and make sure the tools are on your terminal’s `PATH`.
 
 | Required tool | Purpose and setup | Check |
 | --- | --- | --- |
 | [Python](https://www.python.org/downloads/macos/) 3.10+ | Runs the supervisor and the Python code inside `install.sh` for installation, upgrades and removal. | `python3 --version` |
 | [Git](https://git-scm.com/downloads/mac) 2.31+ | Creates worktrees and local commits. Configure your Git name and email for your projects. | `git --version` |
-| [Herdr TUI](https://herdr.dev/tui/docs/install/) | Opens agent tabs. Check that `--kind` lists both `codex` and `agy`. | `herdr agent start --help` |
+| [Herdr desktop app](https://herdr.dev/) **or** [Herdr TUI](https://herdr.dev/tui/docs/install/) | Desktop opens native tabs with `herdr-app` and uses `hc` (or `herdr-core`). The TUI uses `herdr` with the `codex` and `agy` agent kinds. | Desktop `herdr-app --version` and `hc --version` · TUI `herdr agent start --help` |
 | [OpenAI Codex CLI](https://developers.openai.com/codex/cli/) | Sign in with `codex login`. | `codex login status` |
 | [Google Antigravity CLI](https://antigravity.google/docs/install/?tab=cli) | Sign in with `agy login`. | `agy login --status` |
 
@@ -20,16 +20,16 @@ Install these tools separately and make sure your shell can find them on `PATH`.
 
 ## Install on macOS
 
-With [Homebrew](https://brew.sh/), install any missing tools and sign in to both providers. Skip tools and logins you already have. See the [setup guide](docs/Herdr-Team-Guide.md#requirements-and-setup) for verification and issue access.
+For native tabs, install the [Herdr desktop app](https://herdr.dev/) and open a terminal in a local space. If you prefer the TUI, install it with `brew install herdr` and start `herdr`. Then install any missing tools and sign in to both providers.
 
 ```sh
-brew install python3 git herdr
+brew install python3 git
 brew install --cask codex antigravity-cli
 codex login
 agy login
 ```
 
-Clone HerdTeam and run the installer. The `export` line makes the default launcher available in this terminal.
+Clone HerdTeam and run the installer. Skip the `export` line if `~/.local/bin` is already on your `PATH`.
 
 ```sh
 git clone https://github.com/xKhronoz/HerdTeam.git
@@ -37,10 +37,20 @@ cd HerdTeam
 sh install.sh install
 export PATH="$HOME/.local/bin:$PATH"
 herdteam doctor
-herdr
 ```
 
-Inside a Herdr shell, run `herdteam demo` for a live trial in a fresh local repository. It uses both providers and consumes model quota. The demo uses sandboxed automatic review and trusts each generated worktree for that agent session. Use `herdteam demo --no-auto` for standard provider prompts.
+### Run directly in the desktop app
+
+In a Herdr desktop terminal, `herdteam doctor` should show **Herdr runtime: GUI** and your space ID. Run these commands in that terminal. There’s no need to start `herdr`.
+
+```sh
+cd /path/to/your/project
+herdteam run "Add CSV export with regression tests"
+```
+
+Keep this terminal open. The lead and specialists appear in background tabs in the same space. Switch to the tab ending in `-lead` to talk to the coordinator. See [runtime detection and recovery](docs/Herdr-Team-Guide.md#desktop-and-tui-sessions) for details.
+
+For a live trial in a fresh local repository, run `herdteam demo` in either runtime. It uses both providers and consumes model quota. The demo uses sandboxed automatic review and trusts each generated worktree for that agent session. Use `herdteam demo --no-auto` for standard provider prompts.
 
 ## Uninstall or upgrade
 
@@ -167,6 +177,6 @@ Inspect the commit sequence with `herdteam status RUN_ID`. The [commit guide](do
 python3 -B -m unittest discover -s tests -v
 ```
 
-These tests exercise real Git worktrees with simulated agents and GitHub and GitLab issue responses. For a live integration check, run the demo in Herdr.
+These tests use real Git worktrees and simulate the Herdr desktop, Core and TUI commands, provider responses and issue lookups. For a live integration check, run the demo in your chosen Herdr runtime.
 
 Use trusted repositories only. Both providers can receive source code and issue context. A run starts from committed HEAD and excludes local edits. HerdTeam leaves publishing, merging and deployment to you.

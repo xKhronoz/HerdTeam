@@ -13,23 +13,25 @@ These instructions cover macOS. The installer uses `/bin/sh` and Python 3.10+ wi
 If you use [Homebrew](https://brew.sh/), install the missing packages from this list. You can also use the installation links in the [requirements table](../README.md#requirements).
 
 ```sh
-brew install python3 git herdr
+brew install python3 git
 brew install --cask codex antigravity-cli
 ```
 
-Check the tools in the shell you will use to start Herdr.
+Choose one way to run Herdr.
+
+- **Desktop app**. Install [Herdr](https://herdr.dev/), open a local space and create a terminal there. Verify `herdr-app --version` and `hc --version` (or `herdr-core --version`) in that terminal. The TUI is optional.
+- **TUI**. Install [Herdr TUI](https://herdr.dev/tui/docs/install/) with `brew install herdr`. Run `herdr agent start --help` and check that `--kind` lists both `codex` and `agy`. Start `herdr` and use a shell tab in its workspace.
+
+Check the shared tools inside your chosen terminal.
 
 ```sh
 python3 --version
 git --version
-herdr --version
-herdr agent start --help
 codex --version
 agy --version
 ```
 
 - Use Git 2.31+ for worktrees and the [absolute Git paths](https://git-scm.com/docs/git-rev-parse/2.31.0) used during conflict recovery.
-- Use [Herdr TUI](https://herdr.dev/tui/docs/install/). Its [agent commands](https://herdr.dev/tui/docs/cli-reference/) must support `start`, `prompt` and `wait`. Look for both `codex` and `agy` under `--kind` in the help output.
 - The Homebrew casks [codex](https://formulae.brew.sh/cask/codex) and [antigravity-cli](https://formulae.brew.sh/cask/antigravity-cli) provide the `codex` and `agy` executables. Both must be available on `PATH` inside Herdr, even with `--lead agy`. If a command is missing, check your shell's `PATH` and open a new terminal after correcting it.
 
 ### Sign in to both providers
@@ -68,7 +70,7 @@ The repository needs at least one commit and a valid Git identity. If the identi
 
 ## First run on macOS
 
-If you already cloned HerdTeam, start at `sh install.sh install` in your checkout. Otherwise, run the full block in Terminal.
+If you already cloned HerdTeam, start at `sh install.sh install` in your checkout. Otherwise, run the full block in your Herdr terminal.
 
 ```sh
 git clone https://github.com/xKhronoz/HerdTeam.git
@@ -76,12 +78,11 @@ cd HerdTeam
 sh install.sh install
 export PATH="$HOME/.local/bin:$PATH"
 herdteam doctor
-herdr
 ```
 
 The installer places the launcher, configuration and skills in `~/.local/share/herdr-team` and links `~/.local/bin/herdteam`. The `export` line applies to the current shell. If needed, add it to your shell startup file, such as `~/.zshrc`, for future terminals. Keep the checkout for upgrades.
 
-Before starting Herdr, `Herdr shell: False` in the doctor output is expected. Inside a Herdr shell tab, run `herdteam doctor` again. Check for `Herdr shell: True` and resolve any missing required commands.
+Look for `Herdr runtime: GUI` and a space ID, or `Herdr runtime: TUI` and a workspace ID. If the runtime is unavailable in an ordinary terminal, open a terminal in Herdr and run `herdteam doctor` there.
 
 Run the demo in that same tab. It uses your signed-in accounts and consumes model quota.
 
@@ -94,6 +95,16 @@ The demo creates a tiny Python project with no remote, asks Codex to fix blank g
 The original shell is the supervisor. Look for the tab ending in `-lead` to talk with the lead. Keep the supervisor running. The other tabs open in the background.
 
 The demo uses [automatic review](#automatic-review) by default. It gives both providers temporary trust for the generated worktrees so you can avoid a separate trust decision in each tab. Run `herdteam demo --no-auto` for standard provider prompts. Add `--approve` to either version to review stages in the supervisor tab.
+
+## Desktop and TUI sessions
+
+In a desktop terminal, run `herdteam run` or `herdteam demo` directly. HerdTeam finds the terminal identified by `HC_TERMINAL_ID` in `herdr-app ls` and checks its space and tab against Herdr Core. Switching the active space while a run is working does not redirect the next agent. Remote spaces and standalone Core terminals outside the open desktop window are unsupported.
+
+Each agent starts in a named background tab in its own checkout. The desktop app passes a short reference to the private brief as the initial interactive prompt. Codex uses `--no-daemon` to keep each terminal independent. Antigravity uses `--prompt-interactive`. Keep both CLIs current. Existing model, sandbox, automatic review and stage approval options apply in both runtimes.
+
+For follow-ups, HerdTeam reuses a verified idle terminal with `hc send --if idle`. If Core reports completion without an idle state, or the CLI does not report its status, the next brief opens in a new numbered tab for that role and worktree. The new session gets the brief and recorded progress. It does not inherit the previous chat. A blocked or unfinished turn needs attention before the run proceeds.
+
+An explicitly started TUI inside a desktop terminal uses the TUI workspace. To get native tabs, start a new run from a regular desktop terminal. `herdteam status RUN_ID` shows the saved runtime and space. Resume in the same runtime and space, keeping the original agents open. Older runs belong to the TUI.
 
 ## Uninstall or upgrade
 
@@ -286,7 +297,7 @@ rows from the shared query to keep the export within the active project.
 
 1. The agent finishes the current increment, runs a focused check and leaves the edits unstaged. It returns the current checkout SHA, changed paths, evidence, `commit.subject`, `commit.body` and a Boolean `more` in its JSON report.
 2. The supervisor checks the SHA, owned files, subject syntax, body and whitespace. The agent and reviewer judge message accuracy. A malformed report pauses the run. Correct the report in the writer tab and use `herdteam resume RUN_ID`.
-3. With `more: true`, the supervisor commits locally and sends a fresh brief with the new SHA to that same tab. With `more: false`, it commits the last change and closes the assignment. Reviewers and QA receive the integrated candidate after all assignments finish.
+3. With `more: true`, the supervisor commits locally and sends the writer a fresh brief with the new SHA in the same worktree. With `more: false`, it commits the last change and closes the assignment. Reviewers and QA receive the integrated candidate after all assignments finish.
 4. Run `herdteam status RUN_ID` to inspect the subjects and commit IDs. The supervisor records the original and integrated IDs in `run.json`. The IDs can differ after cherry-picking. In the candidate checkout, use `git log -n 10 --format=full` to inspect the bodies.
 
 Finish any runs that used the older, single-commit report format before upgrading.
@@ -294,7 +305,7 @@ Finish any runs that used the older, single-commit report format before upgradin
 ## How a run moves through the team
 
 1. **Plan.** The lead inspects the code and baseline, specifies acceptance criteria and checks, and groups assignments by dependency. Parallel roles must have disjoint literal file or directory paths.
-2. **Build.** Each writer gets a detached Git worktree at the batch's starting commit. The supervisor sends a short Herdr prompt referencing a private brief. A structured result file and a settled CLI are both required. Terminal idle status alone never counts as success.
+2. **Build.** Each writer gets a detached Git worktree at the batch's starting commit. The supervisor sends a short Herdr prompt referencing a private brief. Every role must write a structured result tied to the expected commit as its last file operation. HerdTeam waits for a working agent to settle when status is available. For a CLI without status reporting, the written handoff signals completion. An idle terminal alone never counts as success.
 3. **Integrate.** The supervisor checks changed paths against declared ownership and the writer's report, stages the listed files, runs whitespace checks, commits each increment locally and cherry-picks the ordered commits onto `feat/herdr-<run-id>`. Conflicts halt integration. A later batch receives the updated commit.
 4. **Verify.** QA reports each required check, command or manual action, observed result and exit status. The reviewer receives the same commit and QA report. A failure goes to the original lead for a bounded correction and fresh verification. An unavailable check blocks progress.
 5. **Deliver.** The supervisor checks for a clean candidate, matching commit IDs and passing verdicts. It runs `git diff --check` and saves `title.txt` and the draft (`mr.md` or `pr.md`) outside the repository. Review the actual diff and evidence before publication. Test evidence is reported by the QA agent. The supervisor validates its structure and commit ID, without independently repeating every test. Remote CI remains a separate check.
@@ -310,7 +321,7 @@ herdteam resume a1b2c3d4
 
 Reports, briefs, the candidate worktree and `run.json` live under `~/.local/state/herdr-team/<run-id>/` by default. Set `HERDTEAM_HOME` to a private directory outside your repositories to relocate future runs. Keep that setting consistent when resuming.
 
-- A blocked agent needs attention in its own tab. Resolve the prerequisite, then ask it to complete the same brief and replace its blocked result. Resume from the original Herdr workspace. The supervisor reuses accepted reports and worktree commits.
+- A blocked agent needs attention in its own tab. Resolve the prerequisite, then ask it to complete the same brief and replace its blocked result. Resume from the original desktop space or TUI workspace. The supervisor reuses accepted reports and worktree commits.
 - If startup timed out, inspect the tab and finish sign-in or trust review. If prompt delivery is uncertain, check its history before pasting the displayed prompt once. Never blindly submit a second copy.
 - If the candidate changed, a conflict occurred, an agent exited before reporting, or the original session was lost, inspect the saved worktrees and reports before recovering manually. Resume depends on live session identities for outstanding work. Abrupt interruption during a Git write can require manual reconciliation.
 - To publish later, inspect `git status`, the exact branch, commit and intended remote in the candidate checkout. Check for an existing pull request or merge request, then use your normal GitHub or GitLab workflow with the generated title and body. If code changes, repeat verification.
@@ -324,7 +335,7 @@ herdteam cleanup a1b2c3d4 --dry-run
 herdteam cleanup a1b2c3d4
 ```
 
-The preview lists the worktrees and retained branch. Cleanup checks for an active supervisor. For unfinished runs it also checks for named agents in the current Herdr session when available. If Herdr is unreachable, verify the listed tabs are closed yourself.
+The preview lists the worktrees and retained branch. Cleanup checks for an active supervisor. For desktop runs it checks live Core terminals before and after confirmation. Close the run’s tabs, including numbered continuation tabs. Closing the window alone can leave those terminals running. If Core is unreachable, restore access and retry. For unfinished TUI runs it checks for named agents in the current session when available. If the TUI is unreachable, verify the listed tabs are closed yourself.
 
 | Run state | Type when prompted | Result |
 | --- | --- | --- |
@@ -346,6 +357,7 @@ The included tests use real Git with simulated agent responses and simulated iss
 ## References
 
 - [Chase's original development team article](https://x.com/0xchasetm/status/2109980695787454803) · [Readable mirror](https://xitter.cf/0xChaseTM/article/2109980695787454803)
-- [Herdr agent automation](https://herdr.dev/tui/docs/agent-automation/) · [Supported agents](https://herdr.dev/tui/docs/agents/)
+- [Herdr desktop commands](https://github.com/herdrdev/herdr-app/blob/master/docs/commands.md) · [Herdr Core](https://github.com/herdrdev/herdr-core)
+- [Herdr TUI agent automation](https://herdr.dev/tui/docs/agent-automation/) · [Supported agents](https://herdr.dev/tui/docs/agents/)
 - [Codex models](https://developers.openai.com/codex/models/) · [Codex CLI flags](https://developers.openai.com/codex/cli/reference/)
 - [Google Antigravity models](https://antigravity.google/docs/models/) · [CLI flags](https://antigravity.google/docs/cli/reference/) · [Skills](https://antigravity.google/docs/skills/)
