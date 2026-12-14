@@ -40,7 +40,7 @@ herdteam doctor
 herdr
 ```
 
-In a shell inside Herdr, run `herdteam demo` for a live trial in a fresh local repository. It uses both providers and consumes model quota.
+Inside a Herdr shell, run `herdteam demo` for a live trial in a fresh local repository. It uses both providers and consumes model quota. The demo uses sandboxed automatic review and trusts each generated worktree for that agent session. Use `herdteam demo --no-auto` for standard provider prompts.
 
 ## Uninstall or upgrade
 
@@ -77,6 +77,24 @@ herdteam run --security --approve --parallel 2 "Add project-level roles"
 ```
 
 The supervisor stays in the original shell. Use the tab ending in `-lead` for design decisions. Running `herdteam run` without a prompt lets you discuss the request there first.
+
+### Choose how approvals work
+
+| Command | Agent approvals | Supervisor |
+| --- | --- | --- |
+| `herdteam demo` | Automatic review | Continues between stages |
+| `herdteam run` | Standard provider prompts | Continues between stages |
+| `herdteam run --auto` | Automatic review | Continues between stages |
+| `herdteam run --approve` | Standard provider prompts | Asks before each stage |
+| `herdteam run --auto --approve` | Automatic review | Asks before each stage |
+
+For a trusted project, combine both switches to review the plan and each stage from the original shell while agents handle routine approvals.
+
+```sh
+herdteam run --auto --approve "Add a regression test and fix the date filter"
+```
+
+Use `--auto` only with repositories you trust. Codex can still ask you to trust a real repository on first use. Antigravity receives session-only trust for each agent's generated checkout. Sign-in, provider policies and sensitive operations can still require attention. See [automatic review](docs/Herdr-Team-Guide.md#automatic-review) for details.
 
 ### Clean up a stopped run
 

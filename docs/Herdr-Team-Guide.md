@@ -91,7 +91,9 @@ herdteam demo
 
 The demo creates a tiny Python project with no remote, asks Codex to fix blank greetings and Antigravity to write tests, and exercises integration, QA and review. The starting repository stays on `main`. If the demo passes, the terminal prints the separate candidate checkout, commit ID and PR description. Run `python3 -B -m unittest -v` in that checkout for a direct check.
 
-The original shell is the supervisor. Look for the tab ending in `-lead` to talk with the lead. Keep the supervisor running. The other tabs open in the background. Use Herdr to inspect any tab asking for trust, sign-in, permission or a decision. A CLI may prompt for each new worktree. Only trust repositories and actions you recognize.
+The original shell is the supervisor. Look for the tab ending in `-lead` to talk with the lead. Keep the supervisor running. The other tabs open in the background.
+
+The demo uses [automatic review](#automatic-review) by default. It gives both providers temporary trust for the generated worktrees so you can avoid a separate trust decision in each tab. Run `herdteam demo --no-auto` for standard provider prompts. Add `--approve` to either version to review stages in the supervisor tab.
 
 ## Uninstall or upgrade
 
@@ -221,11 +223,32 @@ Only the assigned writers launch. Even a single-writer job gets a separate QA se
 | `--lead agy` | Change the coordinator for this run. Other specialists keep their assignments. |
 | `--parallel 2` | Cap concurrently assigned workers and reviewers. Default 3. Completed tabs stay open for inspection. |
 | `--repairs 0` | Stop on the first QA or review failure. Default 1 automatic repair cycle, maximum 2. |
+| `--auto` | Request sandboxed automatic review in both providers for a trusted project. The demo enables this by default. |
 | `--approve` | Pause at the plan, each implementation batch, QA, review and release notes. Answer in the original shell. |
 | `--security` | Always include the additional defensive review. The lead may also request it. |
 | `--minutes 60` | Set the wait for each outstanding report. Default 45 minutes. A timeout pauses the supervisor and leaves sessions running. |
 
 To change model priority or role instructions across repositories, edit the installed `team.json` or set `HERDTEAM_CONFIG` to the absolute path of a custom copy. A single role can use an explicit model ID, for example `HERDTEAM_MODEL_BACKEND=gpt-6.3-astra herdteam run "Trace and fix the retry bug"`. Use `default` to omit the flag. Use underscores for role names with hyphens. Confirm IDs with `agy models` or the Codex model picker. Model routing is frozen per run.
+
+### Automatic review
+
+Choose how agents handle routine tool requests separately from when the supervisor pauses for your decisions. A normal `herdteam run` uses the existing provider settings. For a repository you trust, try either of these commands.
+
+```sh
+herdteam run --auto --issue 42
+herdteam run --auto --approve "Add CSV export and verify project scoping"
+```
+
+Both commands request automatic review. The second also asks for stage approval in the original shell. This works with either lead. `herdteam status RUN_ID` shows the requested agent and supervisor settings. Resuming a run keeps those settings. Runs created before this feature keep standard prompts.
+
+| Provider | Tool requests | Folder trust |
+| --- | --- | --- |
+| [Codex CLI](https://developers.openai.com/codex/cli/reference/) | `--approve-for-me` uses automatic review with the workspace-write sandbox. | The demo passes a temporary [project trust setting](https://developers.openai.com/codex/config-reference/) for the exact checkout. Real projects use Codex's own trust decision, so the first session can ask about the repository. |
+| [Antigravity CLI](https://antigravity.google/docs/cli/reference/) | `--sandbox --mode auto` requests automatic review of commands. | For each automatic session, `--settings` supplies the agent's exact checkout in `trustedWorkspaces`. |
+
+HerdTeam verifies that the checkout is a detached worktree of the run's repository. It passes the agent's own mailbox through `--add-dir`. HerdTeam does not edit either provider's global trust list. Use automatic review only when you trust the repository's code, hooks and configuration.
+
+**If a tab still needs attention**, check for sign-in, project or hook trust, tool permissions, account restrictions or a question from the agent. Provider policies can block requests. [Antigravity auto mode](https://antigravity.google/docs/learn/permissions-and-unattended-runs/) may be unavailable on some accounts or hosts. The supervisor never sends approval keystrokes. If the installed CLIs lack the required flags, update them or use `herdteam demo --no-auto` or a regular `herdteam run`.
 
 ### Bundled skills
 
