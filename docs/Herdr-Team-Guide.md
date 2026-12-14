@@ -1,4 +1,4 @@
-# Herdr development team
+# HerdTeam guide
 
 Give one lead a task in a Git repository. The lead chooses who works on it, agrees on interfaces and assigns files. A local Python program opens the corresponding Codex and Antigravity tabs in Herdr, integrates the changes, sends the resulting commit to QA and review, and prepares a pull request draft.
 
@@ -9,7 +9,7 @@ The target is a **local feature branch with an evidence-backed PR description**.
 From the root of your HerdTeam checkout, run these commands in Terminal.
 
 ```sh
-sh install.sh
+sh install.sh install
 herdteam doctor
 herdr
 ```
@@ -24,24 +24,40 @@ The demo creates a tiny Python project with no remote, asks Codex to fix blank g
 
 The original shell is the supervisor. Look for the tab ending in `-lead` to talk with the lead. Keep the supervisor running. The other tabs open in the background. Use Herdr to inspect any tab asking for trust, sign-in, permission or a decision. A CLI may prompt for each new worktree. Only trust repositories and actions you recognize.
 
-Requirements are Python 3.10+, Git with an author identity for your own projects, Herdr with `agent start` support for `codex` and `agy`, and both signed-in CLIs on the shell PATH. The installer copies the launcher and team configuration to `~/.local/share/herdr-team` and links `~/.local/bin/herdteam`. It refuses to overwrite existing files and leaves your shell and provider settings alone. If necessary use `~/.local/bin/herdteam` directly. You can also run the launcher in your checkout by absolute path without installing.
+Requirements are Python 3.10+, Git with an author identity for your own projects, Herdr with `agent start` support for `codex` and `agy`, and both signed-in CLIs on the shell PATH. The installer places the launcher, configuration and all role skills in `~/.local/share/herdr-team` and links `~/.local/bin/herdteam`. Add `~/.local/bin` to PATH if necessary. Your shell, provider configuration and global skills stay unchanged. Keep the source checkout for future upgrades.
 
 ## Uninstall or upgrade
 
-1. Finish active runs and close the corresponding agent tabs. To remove a completed run's clean worktrees, run `herdteam cleanup RUN_ID` before uninstalling. Inspect incomplete or dirty worktrees manually.
-2. Run the following from the HerdTeam source checkout. Use the latest checkout if your original copy predates the uninstaller.
+Finish active runs and close their agent tabs before maintenance. To remove the clean worktrees of a completed run, use `herdteam cleanup RUN_ID` before uninstalling. Review dirty worktrees and incomplete runs separately.
+
+### First upgrade from a two-script installation
+
+From your existing HerdTeam checkout, get the new installer and run it once.
 
 ```sh
-sh uninstall.sh
+git pull --ff-only && sh install.sh
 ```
 
-For a custom prefix, use the same absolute path used for installation, for example `HERDTEAM_PREFIX="$HOME/tools" sh uninstall.sh`.
+The installer recognizes the previous launcher, keeps the existing team settings and adds the full skill bundle. You do not need to uninstall first. If your old installation used a custom prefix, pass the same absolute prefix to the new script.
 
-The script verifies the launcher symlink before unlinking it. It moves the installed files and configuration to a private backup directory under the prefix's `share` folder and prints the location. A missing or unrelated launcher alongside an existing installation stops the script. Inspect the paths before changing anything manually.
+### Regular maintenance
 
-The source checkout, custom configuration outside the install directory, Herdr integrations, user skills and project branches stay in place. The script preserves the run directory (`~/.local/state/herdr-team` or `HERDTEAM_HOME`). It can contain registered Git worktrees and uncommitted work. Keep it until you have reviewed the runs and removed worktrees through Git or HerdTeam.
+| Operation | From the HerdTeam checkout | From the installed CLI |
+| --- | --- | --- |
+| Install the current checkout | `sh install.sh` or `sh install.sh install` | Use the checkout |
+| Fetch and install the latest main | `sh install.sh upgrade` | `herdteam upgrade` |
+| Install local changes offline | `sh install.sh upgrade --local` | `herdteam upgrade --local` |
+| Remove the installed launcher | `sh install.sh uninstall` | `herdteam uninstall` |
 
-To upgrade, update the source checkout with `git pull --ff-only`, uninstall the old copy, run `sh install.sh` with the same prefix and then run `herdteam doctor`. Reapply any custom role settings from the backup. Remove the backup manually once you have confirmed the new installation works.
+The CLI remembers the source directory and derives the prefix from its installation. For a custom location, use an absolute prefix with shell commands, for example `HERDTEAM_PREFIX="$HOME/tools" sh install.sh install`. Then run `"$HOME/tools/bin/herdteam" upgrade` from any directory. You can also use the same prefix with `sh install.sh upgrade` and `sh install.sh uninstall`.
+
+**Updates.** In a Git checkout, automatic upgrade requires a clean main branch and the official HerdTeam origin. It runs `git pull --ff-only origin main`, then runs the refreshed installer. Use `--local` with forks, other branches or local edits. A source directory without Git metadata uses its local files. If you move or remove the checkout, run `sh install.sh` from the new one to update the saved path. The installed uninstall command works even if the original checkout is gone.
+
+**Settings.** The installer validates the bundle before replacing the installation. Running it again with identical files leaves the installation untouched. Each upgrade merges modified settings from the installed `team.json` with the incoming defaults. Edited lists, such as a role's skills, are preserved as a unit. The first upgrade from a legacy installation keeps existing role settings because it has no saved defaults to compare against. Files selected with `HERDTEAM_CONFIG` are left alone.
+
+**Backups.** When replacing or uninstalling, HerdTeam moves the old installation into a private backup under the prefix's `share` directory and prints its location. Review any local edits to bundled skills in this backup. Run `herdteam doctor` after upgrading. Delete an old backup manually once you no longer need it.
+
+**Removal.** The installer verifies that the launcher points to the expected installation before unlinking it. It refuses to overwrite an unrelated launcher. Uninstall leaves the source checkout, global provider settings, Git branches and run directory (`~/.local/state/herdr-team` or `HERDTEAM_HOME`) intact. Run data may include registered worktrees and uncommitted edits.
 
 ## Everyday commands
 
@@ -96,7 +112,13 @@ Only the assigned writers launch. Even a single-writer job gets a separate QA se
 
 To change model priority or role instructions across repositories, edit the installed `team.json` or set `HERDTEAM_CONFIG` to the absolute path of a custom copy. A single role can use an explicit model ID, for example `HERDTEAM_MODEL_BACKEND=gpt-6.3-astra herdteam run "Trace and fix the retry bug"`. Use `default` to omit the flag. Use underscores for role names with hyphens. Confirm IDs with `agy models` or the Codex model picker. Model routing is frozen per run.
 
-HerdTeam includes the incremental commit instructions in every writer brief, even with a custom team configuration. Other skill names in the configuration are suggestions. The supervisor sends existing local SKILL.md paths from `~/.agents/skills`, `~/.gemini/config/skills` or `~/.codex/skills`. Agents use them only when relevant and accessible. This avoids copying personal skills into a project or rewriting discovery settings. A provider can request read permission. Browser checks require an available browser tool and a runnable application.
+### Bundled skills
+
+The [skill directory](../skills/README.md) lists all 15 skills, the roles that use them, their sources and license notices. Installation includes supporting references, templates, helper scripts and metadata. A new task copies only the assigned bundled skills into that agent's mailbox. This lets the agent read the instructions without changing global discovery settings or committing skills to your projects.
+
+Bundled skills take priority over matching personal names. Additional names in a custom team configuration can resolve from `~/.agents/skills`, `~/.gemini/config/skills` or `~/.codex/skills`. Their paths may require provider read permission. The commit workflow is also embedded in every writer brief.
+
+Agents follow only relevant guidance within the assigned scope. Browser checks need a runnable app and an available browser tool. Optional skill helpers can have their own runtime requirements. The installer copies the helpers without executing them.
 
 ## Incremental commits
 

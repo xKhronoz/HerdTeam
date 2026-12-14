@@ -2,7 +2,7 @@
 
 Give one lead a prompt or GitHub issue. HerdTeam coordinates OpenAI Codex and Google Antigravity in Herdr, runs independent assignments in separate Git worktrees, and produces a local feature branch and a pull request draft.
 
-[Full guide](docs/Herdr-Team-Guide.md) · [Agent and model configuration](team.json)
+[Full guide](docs/Herdr-Team-Guide.md) · [15 bundled skills](skills/README.md) · [Agent and model configuration](team.json)
 
 ## Install on macOS
 
@@ -11,7 +11,7 @@ Use Python 3.10 or later, Git, Herdr, and the signed-in `codex` and `agy` CLIs. 
 ```sh
 git clone https://github.com/xKhronoz/HerdTeam.git
 cd HerdTeam
-sh install.sh
+sh install.sh install
 herdteam doctor
 herdr
 ```
@@ -20,9 +20,26 @@ In a shell inside Herdr, run `herdteam demo` for a live trial in a fresh local r
 
 ## Uninstall or upgrade
 
-Finish active runs first. From the cloned repository, run `sh uninstall.sh`. For a custom install, use the same `HERDTEAM_PREFIX` you used at setup. The uninstaller removes the launcher, backs up the installation including your configuration, and leaves project branches, worktrees and reports intact.
+HerdTeam uses [one installer](install.sh). Finish any active runs before upgrading or removing it.
 
-To upgrade, pull the latest version, uninstall the old copy and run `sh install.sh` again. See the [uninstall guide](docs/Herdr-Team-Guide.md#uninstall-or-upgrade) for cleanup and configuration details.
+| Task | From the HerdTeam checkout | From any directory after installation |
+| --- | --- | --- |
+| Install or reapply this checkout | `sh install.sh install` | |
+| Update from the main branch | `sh install.sh upgrade` | `herdteam upgrade` |
+| Apply local files without fetching | `sh install.sh upgrade --local` | `herdteam upgrade --local` |
+| Uninstall | `sh install.sh uninstall` | `herdteam uninstall` |
+
+**Upgrading from the old installer?** Run this once in the existing HerdTeam checkout.
+
+```sh
+git pull --ff-only && sh install.sh
+```
+
+No separate uninstall step is needed. Future upgrades use the original checkout and keep your settings. Uninstall backs up the installed files and leaves Git branches, worktrees and run history alone. See the [maintenance guide](docs/Herdr-Team-Guide.md#uninstall-or-upgrade) for custom prefixes and recovery.
+
+## Bundled skills
+
+All 15 skills assigned by [team.json](team.json) are included in [skills/](skills/README.md). Each agent gets its assigned instructions and supporting files in its run directory. Neither provider requires a separate skill installation. `herdteam doctor` lists each role and its available skills.
 
 ## Work in any local repository
 
