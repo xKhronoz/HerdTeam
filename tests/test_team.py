@@ -1,5 +1,6 @@
 import argparse
 import copy
+import fcntl
 import io
 from importlib.util import module_from_spec, spec_from_loader
 from importlib.machinery import SourceFileLoader
@@ -251,6 +252,126 @@ class WorkflowTests(unittest.TestCase):
         with patch("builtins.input", return_value="n"), self.assertRaises(ht.Stop):
             team.execute()
         self.assertEqual(list(team.s["jobs"]), ["r0-lead"])
+
+    def paused_run(self, agents=""):
+        team = ht.launch(self.args)
+        team.dispatch("r0-lead", "lead", team.s["base"], {"failure": None})
+        job = team.s["jobs"]["r0-lead"]
+        Path(job["result"]).unlink()
+        real = ht.command
+        def command(*args, **kwargs):
+            if args[:3] == ("herdr", "agent", "list"):
+                return agents or '{"result":{"agents":[]}}'
+            return real(*args, **kwargs)
+        mock = patch.object(ht, "command", command)
+        mock.start()
+        self.addCleanup(mock.stop)
+        return team
+
+    def test_preview_cancel_and_retire_unfinished_run(self):
+        team = self.paused_run()
+        run_id = team.s["id"]
+        initial = team.state.read_bytes()
+        argv = ["herdteam", "cleanup", run_id]
+        with patch.object(ht.sys, "argv", argv + ["--dry-run"]), patch("builtins.input") as confirm:
+            ht.main()
+            confirm.assert_not_called()
+        with patch("builtins.input", return_value=run_id), self.assertRaisesRegex(ht.Stop, "Cancelled"):
+            ht.cleanup(team)
+        self.assertEqual(team.state.read_bytes(), initial)
+        self.assertTrue(team.tree.exists())
+        self.assertTrue((team.root / "lead").exists())
+        with patch.object(ht.sys, "argv", argv), patch("builtins.input", return_value="abandon " + run_id):
+            ht.main()
+        self.assertTrue(ht.existing(run_id).s["cleaned"])
+        self.assertFalse(team.tree.exists())
+        self.assertFalse((team.root / "lead").exists())
+        self.assertTrue(Path(team.s["jobs"]["r0-lead"]["brief"]).is_file())
+        self.assertEqual(ht.git(team.repo, "rev-parse", team.s["branch"]), team.s["base"])
+        self.assertEqual((team.repo / "local only").read_text(), "retain me")
+        with patch.object(ht.sys, "argv", ["herdteam", "resume", run_id]), patch.object(ht.Team, "execute") as run:
+            ht.main()
+            run.assert_not_called()
+
+    def test_cleanup_refuses_active_supervisor_or_agent(self):
+        team = self.paused_run()
+        with (team.root / "supervisor.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(ht.sys, "argv", ["herdteam", "cleanup", team.s["id"]]), self.assertRaisesRegex(
+                    ht.Stop, "supervisor is active"):
+                ht.main()
+        name = team.s["jobs"]["r0-lead"]["name"]
+        with patch.object(ht, "command", return_value=json.dumps({"result": [{"name": name}]})), \
+                self.assertRaisesRegex(ht.Stop, name):
+            ht.check_agent_tabs(team)
+        self.assertTrue(team.tree.exists())
+
+    def test_cleanup_checks_all_worktrees_and_rechecks_after_confirmation(self):
+        team = self.paused_run()
+        lead = team.root / "lead"
+        excludes = Path(ht.git(lead, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
+        with excludes.open("a") as f:
+            f.write("\nignored.txt\n")
+        for name in ("README.md", "new.txt", "ignored.txt"):
+            with self.subTest(name=name):
+                target = lead / name
+                target.write_text("keep")
+                with self.assertRaisesRegex(ht.Stop, "Retained changes"):
+                    ht.cleanup(team)
+                self.assertTrue(team.tree.exists())
+                self.assertEqual(target.read_text(), "keep")
+                if name == "README.md":
+                    target.write_text("Hello\n")
+                else:
+                    target.unlink()
+        def change_during_prompt(_):
+            (lead / "late-file").write_text("late edit")
+            return "abandon " + team.s["id"]
+        with patch("builtins.input", side_effect=change_during_prompt), self.assertRaisesRegex(ht.Stop, "Retained"):
+            ht.cleanup(team)
+        self.assertTrue(team.tree.exists())
+        self.assertNotIn("cleanup_started", ht.read(team.state))
+
+    def test_cleanup_retains_detached_commit_until_saved(self):
+        team = self.paused_run()
+        lead = team.root / "lead"
+        ht.git(lead, "commit", "--allow-empty", "-m", "Keep this detached commit")
+        head = ht.git(lead, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(ht.Stop, "Save it on a local branch"):
+            ht.cleanup(team)
+        self.assertTrue(team.tree.exists())
+        ht.git(lead, "branch", "saved-work", head)
+        with patch("builtins.input", return_value="abandon " + team.s["id"]):
+            ht.cleanup(team)
+        self.assertEqual(ht.git(team.repo, "rev-parse", "saved-work"), head)
+
+    def test_cleanup_refuses_locked_and_misdirected_paths(self):
+        team = self.paused_run()
+        lead = team.root / "lead"
+        ht.git(team.repo, "worktree", "lock", lead)
+        with self.assertRaisesRegex(ht.Stop, "Locked"):
+            ht.cleanup(team)
+        ht.git(team.repo, "worktree", "unlock", lead)
+        team.s["jobs"]["r0-lead"]["tree"] = str(self.repo)
+        with self.assertRaisesRegex(ht.Stop, "Unexpected checkout path"):
+            ht.cleanup(team)
+        self.assertTrue(team.tree.exists())
+
+    def test_cleanup_can_retry_after_interruption(self):
+        team = self.paused_run()
+        real = ht.git
+        def interrupted(repo, *args):
+            if args[:2] == ("worktree", "remove") and Path(args[2]).name == "lead":
+                raise ht.Stop("interrupted")
+            return real(repo, *args)
+        with patch("builtins.input", return_value="abandon " + team.s["id"]):
+            with patch.object(ht, "git", interrupted), self.assertRaisesRegex(ht.Stop, "interrupted"):
+                ht.cleanup(team)
+            with patch.object(ht.sys, "argv", ["herdteam", "resume", team.s["id"]]), \
+                    self.assertRaisesRegex(ht.Stop, "Retry herdteam cleanup"):
+                ht.main()
+            ht.cleanup(ht.Team(team.root))
+        self.assertTrue(ht.read(team.state)["cleaned"])
 
     def test_no_evidence(self):
         self.agents.qa = "missing"

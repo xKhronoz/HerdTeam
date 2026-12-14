@@ -796,22 +796,87 @@ def status(team):
         print("Local candidate", s["candidate"], team.draft)
 
 
-def cleanup(team):
+def cleanup_plan(team):
+    """Check every checkout before removing any, including work left by a paused run."""
     s = team.s
-    require(s.get("candidate"), "Retaining unfinished worktrees. Inspect the run before manual cleanup.")
-    clean(team.tree, s["candidate"])
-    paths = {Path(job["tree"]) for job in s["jobs"].values()}
-    paths.add(team.tree)
-    paths = sorted(t for t in paths if t.exists())
-    for t in paths:
-        require(t.parent == team.root and not t.is_symlink(), "Unexpected checkout path")
-        require(not git(t, "status", "--porcelain", "-uall", "--ignored"), f"Retained changes or ignored files in {t}")
-    print("Close the run's agent tabs before continuing. This removes the listed clean worktrees only.")
-    print(*paths, sep="\n")
-    require(input("Type the run ID to continue: ").strip() == s["id"], "Cancelled")
-    for tree in paths:
+    require(team.root == STATE / s["id"] and team.root.resolve() == team.root, "Unexpected run directory")
+    paths = {team.tree: None}
+    for key, job in s["jobs"].items():
+        tree = Path(job["tree"])
+        expected = "lead" if job["role"] == "lead" else key
+        require(tree.parent == team.root and tree.name == expected and tree != team.tree,
+                "Unexpected checkout path")
+        paths[tree] = job
+
+    listing = git(team.repo, "-c", "core.quotePath=false", "worktree", "list", "--porcelain")
+    registered = {}
+    for record in listing.split("\n\n"):
+        fields = dict(line.partition(" ")[::2] for line in record.splitlines())
+        registered[Path(fields["worktree"])] = fields
+    require(not any(p.parent == team.root and p not in paths for p in registered),
+            "Unexpected worktree in run directory. Inspect git worktree list.")
+    plan = {}
+    for tree, job in paths.items():
+        if not tree.exists() and not tree.is_symlink() and tree not in registered:
+            continue  # An interrupted cleanup can be retried.
+        require(tree.is_dir() and not tree.is_symlink() and tree in registered
+                and Path(git(tree, "rev-parse", "--show-toplevel")).resolve() == tree,
+                f"Unexpected or missing worktree at {tree}")
+        record = registered[tree]
+        require("locked" not in record and "prunable" not in record, f"Locked or stale worktree at {tree}")
+        head = record["HEAD"]
+        if tree == team.tree:
+            require(record.get("branch") == "refs/heads/" + s["branch"], "Unexpected candidate branch")
+            require(not s.get("candidate") or head == s["candidate"], f"HEAD changed in {tree}")
+        else:
+            require("detached" in record, f"Unexpected branch in {tree}")
+            # Completed writers can have cherry-picked equivalents with different commit IDs.
+            integrated = job.get("integrated") and head == job.get("commit")
+            if not (s.get("candidate") and integrated):
+                require(git(tree, "for-each-ref", "--contains", head, "--format=%(refname)", "refs/heads"),
+                        f"Unreferenced commit {head} in {tree}. Save it on a local branch before cleanup.")
+        require(not git(tree, "--no-optional-locks", "status", "--porcelain", "-uall", "--ignored"),
+                f"Retained changes or ignored files in {tree}")
+        plan[tree] = head
+    return plan
+
+
+def check_agent_tabs(team):
+    names = {j["name"] for j in team.s["jobs"].values()}
+    if not names:
+        return
+    try:
+        listing = command("herdr", "agent", "list", timeout=5)
+    except (Stop, OSError, subprocess.TimeoutExpired):
+        print("Could not check Herdr. Verify these agents are closed:", *sorted(names))
+        return
+    active = names.intersection(re.findall(r"ht-[a-f0-9]{8}-[a-z0-9-]+", listing))
+    require(not active, "Close these Herdr agents before cleanup: " + ", ".join(sorted(active)))
+
+
+def cleanup(team, dry_run=False):
+    s = team.s
+    unfinished = not s.get("candidate")
+    plan = cleanup_plan(team)
+    if unfinished:
+        print("This run is unfinished. Cleanup ends the run and prevents resume.")
+    print("Worktrees to remove:", *plan, sep="\n")
+    print(f"Keep branch {s['branch']} and run records in {team.root}")
+    if unfinished:
+        check_agent_tabs(team)
+    if dry_run:
+        print("Preview only. No worktrees removed.")
+        return
+    confirmation = ("abandon " if unfinished else "") + s["id"]
+    require(input(f"Close the run's agent tabs, then type '{confirmation}' to continue: ").strip()
+            == confirmation, "Cancelled. No worktrees removed.")
+    require(cleanup_plan(team) == plan, "Checkouts changed during confirmation. Run cleanup again.")
+    s["cleanup_started"] = True
+    team.checkpoint()
+    for tree in plan:
         git(team.repo, "worktree", "remove", str(tree))
     s["cleaned"] = True
+    s.pop("cleanup_started")
     team.checkpoint()
     print(f"Kept {s['branch']} and {team.root}")
 
@@ -854,8 +919,11 @@ def main():
     run.add_argument("--parallel", type=int, choices=range(1, 6), default=3, help="Maximum simultaneous assignments")
     run.add_argument("--minutes", type=int, default=45, help="Report wait per job before pausing")
     run.add_argument("--repairs", type=int, choices=range(MAX_REPAIRS+1), default=1)
-    for action in ("resume", "status", "cleanup"):
+    for action in ("resume", "status"):
         cmds.add_parser(action).add_argument("id")
+    remove = cmds.add_parser("cleanup", help="Remove clean worktrees, keeping the branch and run records")
+    remove.add_argument("id")
+    remove.add_argument("--dry-run", action="store_true", help="Inspect worktrees without removing them")
     args = cli.parse_args()
     if args.cmd in {"upgrade", "uninstall"}:
         manage_installation(args)
@@ -874,10 +942,20 @@ def main():
     if args.cmd == "status":
         status(team)
         return
-    with (team.root / "supervisor.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    lock_path = team.root / "supervisor.lock"
+    with lock_path.open("r" if lock_path.exists() else "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop("The supervisor is active. Stop it in the original tab before cleanup or resume.")
+        team = Team(team.root)
+        if team.s.get("cleaned"):
+            print("Already cleaned.", team.root)
+            return
         if args.cmd == "cleanup":
-            cleanup(team)
+            cleanup(team, dry_run=args.dry_run)
+        elif team.s.get("cleanup_started"):
+            raise Stop(f"Cleanup was interrupted. Retry herdteam cleanup {team.s['id']}.")
         elif team.s.get("candidate"):
             status(team)
         else:
