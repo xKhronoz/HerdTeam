@@ -156,6 +156,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual({b["role"] for b in self.agents.briefs},
                          {"lead", "backend", "frontend", "tests", "qa", "review", "review-codex", "security", "release"})
         self.assertEqual(len({b["candidate_sha"] for b in self.agents.briefs[-5:]}), 1)
+        for brief in self.agents.briefs:
+            expected = team.roles[brief["role"]]["skills"]
+            paths = [Path(name) for name in brief["skills"]]
+            self.assertEqual([p.parent.name for p in paths], expected)
+            for skill in paths:
+                self.assertTrue(skill.is_relative_to(Path(brief["result_path"]).parent))
+                self.assertEqual(skill.read_bytes(), (root / "skills" / skill.parent.name / "SKILL.md").read_bytes())
+        self.assertFalse((self.repo / "skills").exists())
         stages = [(c[1], c[2].split("-")[-1]) for c in self.agents.calls if c[0] == "agent"]
         self.assertLess(stages.index(("prompt", "frontend")), stages.index(("wait", "backend")))
         count = len(self.agents.calls)
