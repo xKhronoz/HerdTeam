@@ -115,7 +115,7 @@ class SimulatedAgents:
         return {"agent": {"state": "working"}}
 
 
-class WorkflowTests(unittest.TestCase):
+class WorkflowFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -129,7 +129,7 @@ class WorkflowTests(unittest.TestCase):
         for p in [
             patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                                     "HERDTEAM_GITLAB_HOST": "",
-                                    "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w7"}),
+                                    "HC_TERMINAL_ID": "", "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w7"}),
             patch.object(ht, "STATE", self.base / "runs"),
             patch.object(ht, "model_catalog", return_value={"gpt-6.3-astra", "gemini-4-neon-high"}),
             patch.object(ht, "herdr", self.agents),
@@ -156,6 +156,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(check.call_count, int(team.s["auto"]))
             return team
 
+
+class WorkflowTests(WorkflowFixture):
     def check_starts(self, auto, demo):
         starts = [c for c in self.agents.calls if c[:2] == ("agent", "start")]
         self.assertEqual({c[4] for c in starts}, {"codex", "agy"})
@@ -668,6 +670,179 @@ echo '{"web_url":"https://gitlab.com/group/sub/repo/-/issues/42","iid":42,"title
             self.assertEqual(ht.issue_text(self.repo, 42)["body"], "B")
 
 
+class DesktopTests(WorkflowFixture):
+    """Simulate the desktop CLI boundary. Git operations and report validation stay real."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ.update(HERDR_ENV="", HERDR_WORKSPACE_ID="", HC_TERMINAL_ID="t1b")
+        self.launches = []
+        self.sends = []
+        self.waits = []
+        self.terms = {}
+        self.space = "sp7"
+        self.next_status = "working"
+        self.lose_reply = False
+        self.command = ht.command
+        self.register("t1b", "start", str(self.repo), ["zsh"], None)
+        options = patch.object(ht, "cli_options", return_value={"--no-daemon", "--prompt-interactive"})
+        options.start()
+        self.addCleanup(options.stop)
+        mock = patch.object(ht, "command", self.desktop)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def register(self, address, title, cwd, argv, state):
+        tab = "tb" + address[1:]
+        self.terms[address] = dict(address=address, state="live", cwd=cwd, argv=argv,
+                                   title=title, labels={"herdr.space": self.space, "herdr.tab": tab},
+                                   status=dict(state=state) if state else None)
+        return tab
+
+    def desktop(self, *args, **kwargs):
+        if args == ("herdr-app", "ls"):
+            tabs = [dict(id=t["labels"]["herdr.tab"], name=t["title"],
+                         terminals=[dict(terminal=addr)]) for addr, t in self.terms.items()]
+            # The active space can change while the supervisor is working.
+            return json.dumps(dict(spaces=[dict(id="other", active=True, tabs=[]),
+                                           dict(id=self.space, active=False, machine=None, tabs=tabs)]))
+        if args[:3] == ("herdr-app", "do", "tab.new"):
+            self.assertEqual(len(args), 4)
+            p = json.loads(args[3])
+            self.assertEqual(p["space"], self.space)
+            self.assertIs(p["focus"], False)
+            self.launches.append(p)
+            addr = f"t{len(self.launches) + 10}"
+            tab = self.register(addr, p["name"], p["folder"], p["argv"], self.next_status)
+            self.agents("agent", "prompt", p["name"], p["task"])
+            if self.lose_reply:
+                self.lose_reply = False
+                raise ht.Stop("lost tab response")
+            return json.dumps(dict(space=self.space, tab=tab, terminal=addr))
+        if args[0] in {"hc", "herdr-core"} and args[1] == "--json":
+            verb = args[2]
+            if verb == "get":
+                return json.dumps(self.terms[args[3]])
+            if verb == "ls":
+                return json.dumps(dict(terminals=list(self.terms.values())))
+            if verb == "wait":
+                addr = args[3]
+                self.waits.append(addr)
+                self.terms[addr]["status"] = dict(state="idle")
+                return json.dumps(dict(terminal=addr, ended=True, reason="status", status="idle"))
+            if verb == "send":
+                self.assertEqual(args[3:5], ("--if", "idle"))
+                addr, prompt = args[5:]
+                self.sends.append(addr)
+                self.agents("agent", "prompt", self.terms[addr]["title"], prompt)
+                return json.dumps(dict(status="idle", started=True, turn=1))
+        self.assertNotIn(args[0], ("herdr", "herdr-app", "hc", "herdr-core"))
+        return self.command(*args, **kwargs)
+
+    def test_gui_demo_launches_both_clis_and_reuses_idle_lead(self):
+        self.agents.qa = "fail-once"
+        with patch.object(ht, "herdr", side_effect=AssertionError("unexpected TUI call")), \
+                patch.object(ht.shutil, "which", side_effect=lambda cli: None if cli in {"herdr", "hc"} else cli):
+            team = self.launch_cli("demo", "--lead", "agy")
+            team.execute()
+        self.assertEqual((team.runtime, team.s["workspace"]), ("gui", "sp7"))
+        self.assertIn("candidate", team.s)
+        self.assertEqual(self.sends, [team.s["lead_pane"]])
+        self.assertEqual(len(self.waits), len(self.launches))
+        self.assertEqual({p["argv"][0] for p in self.launches}, {"agy", "codex"})
+        self.assertEqual(self.launches[0]["argv"][0], "agy")
+        for p in self.launches:
+            tree = Path(p["folder"])
+            argv = p["argv"]
+            self.assertEqual(tree.parent, team.root)
+            self.assertIn(str(team.root / "mail" / tree.name), argv)
+            self.assertIn(".brief.json", p["task"])
+            if argv[0] == "codex":
+                self.assertIn("--no-daemon", argv)
+                self.assertIn("--approve-for-me", argv)
+                self.assertTrue(any(v.startswith("projects=") for v in argv))
+            else:
+                self.assertEqual(argv[-1], "--prompt-interactive")
+                self.assertEqual(argv[argv.index("--mode") + 1], "auto")
+                self.assertEqual(json.loads(argv[argv.index("--settings") + 1]),
+                                 {"trustedWorkspaces": [str(tree)]})
+
+    def test_nonreporting_cli_receives_fresh_increment_without_typing_into_shell(self):
+        self.next_status = None
+        self.agents.multiple = True
+        team = self.launch_cli("run", "a task with $(echo untrusted)")
+        team.execute()
+        self.assertFalse(self.sends or self.waits)
+        self.assertEqual(len(team.s["jobs"]["r0-backend"]["increments"]), 2)
+        launches = [p for p in self.launches if Path(p["folder"]).name == "r0-backend"]
+        self.assertEqual(len(launches), 2)
+        self.assertNotEqual(launches[0]["name"], launches[1]["name"])
+        self.assertIn(".2.brief.json", launches[1]["task"])
+        for p in self.launches:
+            self.assertNotIn("echo untrusted", json.dumps(p))
+            self.assertNotIn("--approve-for-me", p["argv"])
+            self.assertNotIn("--mode", p["argv"])
+            self.assertIn("--sandbox", p["argv"])
+        with self.assertRaisesRegex(ht.Stop, "Close these Herdr desktop tabs"):
+            ht.cleanup(team, dry_run=True)
+        self.terms.clear()
+        with patch("builtins.input", return_value=team.s["id"]):
+            ht.cleanup(team)
+        self.assertTrue(team.s["cleaned"])
+
+    def test_lost_tab_response_resumes_without_duplicate_launch(self):
+        self.lose_reply = True
+        team = ht.launch(self.args)
+        with self.assertRaisesRegex(ht.Stop, "lost tab response"):
+            team.execute()
+        resumed = ht.Team(team.root)
+        resumed.execute()
+        self.assertIn("candidate", resumed.s)
+        self.assertEqual(len([b for b in self.agents.briefs if b["role"] == "lead"]), 1)
+
+    def test_blocked_or_moved_terminal_pauses_before_integration(self):
+        self.next_status = "blocked"
+        team = ht.launch(self.args)
+        with self.assertRaisesRegex(ht.Stop, "blocked"):
+            team.execute()
+        self.assertEqual(len(self.launches), 1)
+        term = self.terms[team.s["lead_pane"]]
+        term.update(status=dict(state="idle"), cwd="/different")
+        with self.assertRaisesRegex(ht.Stop, "no longer matches"):
+            ht.Team(team.root).execute()
+        self.assertFalse(self.sends)
+        with self.assertRaisesRegex(ht.Stop, "Close these Herdr desktop tabs"):
+            ht.cleanup(team, dry_run=True)
+
+    def test_resume_requires_original_runtime_and_space(self):
+        team = ht.launch(self.args)
+        self.space = "sp9"
+        self.terms["t1b"]["labels"]["herdr.space"] = self.space
+        with self.assertRaisesRegex(ht.Stop, "original Herdr GUI"):
+            team.execute()
+        os.environ.update(HERDR_ENV="1", HERDR_WORKSPACE_ID="sp7")
+        with self.assertRaisesRegex(ht.Stop, "original Herdr GUI"):
+            team.execute()
+        del team.s["runtime"]
+        team.checkpoint()
+        self.assertEqual(ht.Team(team.root).runtime, "tui")
+        self.assertFalse(self.launches)
+
+    def test_desktop_requires_interactive_agent_flags_before_creating_worktrees(self):
+        with patch.object(ht, "cli_options", return_value={"--no-daemon"}), \
+                self.assertRaisesRegex(ht.Stop, "--prompt-interactive"):
+            self.launch_cli("demo")
+        self.assertFalse(ht.STATE.exists())
+        self.assertFalse(self.launches)
+
+    def test_missing_desktop_context_stops_before_creating_demo(self):
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "t99"}), self.assertRaisesRegex(ht.Stop, "local space"):
+            self.launch_cli("demo")
+        with patch.object(ht.shutil, "which", return_value=None), self.assertRaisesRegex(ht.Stop, "herdr-app"):
+            ht.launch(self.args)
+        self.assertFalse(ht.STATE.exists())
+
+
 class Validation(unittest.TestCase):
     def test_model_flag_does_not_count_as_mode_support(self):
         help_results = [argparse.Namespace(returncode=0, stdout=flags) for flags in
@@ -720,5 +895,5 @@ class Validation(unittest.TestCase):
         self.assertEqual(roles["backend"]["kind"], "codex")
 
     def test_outside_herdr(self):
-        with patch.dict(os.environ, {"HERDR_ENV": ""}), self.assertRaises(ht.Stop):
+        with patch.dict(os.environ, {"HERDR_ENV": "", "HC_TERMINAL_ID": ""}), self.assertRaises(ht.Stop):
             ht.inside()
