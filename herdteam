@@ -255,15 +255,18 @@ def under(path, root):
 
 
 def validate_plan(p, repositories=None):
+    waves = p.get("waves")
+    limit = len(WRITERS) * (len(repositories) if repositories else 1)
+    require(isinstance(waves, list) and waves and all(isinstance(w, list) and w for w in waves),
+            "The lead returned no usable writer assignments. An OK plan needs at least one nonempty "
+            "wave. Runs start from committed HEAD and exclude local edits. If the work is unavailable "
+            "in the checkout, report BLOCKED instead of inventing an assignment.")
+    require(len(waves) <= limit, f"Plan exceeds the limit of {limit} waves")
     require(nonempty(p.get("goal")) and nonempty(p.get("contract")), "Missing goal or interface contract")
     require(strings(p.get("acceptance")) and strings(p.get("checks")), "Missing acceptance criteria or checks")
     require(nonempty(p.get("baseline")) and isinstance(p.get("security"), bool), "Missing baseline or security decision")
-    waves = p.get("waves")
-    limit = len(WRITERS) * (len(repositories) if repositories else 1)
-    require(isinstance(waves, list) and 1 <= len(waves) <= limit, "Expected a nonempty list of waves")
     seen = set()
     for wave in waves:
-        require(isinstance(wave, list) and wave, "Empty wave")
         owned = {}
         for job in wave:
             require(isinstance(job, dict), "Invalid job")
@@ -423,6 +426,10 @@ PLAN = """Discuss the request with the user in this tab when necessary. If no re
 ask what to build. Read relevant repository files and identify baseline failures. For repairs,
 inspect the new candidate via git diff base_sha candidate_sha from your original checkout.
 Translate the objective into the minimum useful set of assignments.
+An OK plan requires at least one nonempty wave of concrete writer assignments. Checkouts
+start from committed HEAD. The supervisor cannot import, stage or commit edits from the
+original source checkout. If the task needs those edits or there is no work for a writer,
+return BLOCKED with the reason. Do not invent work or return OK with empty waves.
 {assignment_rules}
 Use only roles in available_writers. Put independent assignments in the same
 wave, with disjoint owned files or directory prefixes. Paths are literal relative paths, no
@@ -777,7 +784,11 @@ class Team:
             clean(Path(job["tree"]), job["start"])
         if role == "lead":
             require(status == "OK", data["summary"])
-            validate_plan(data, self.repositories)
+            try:
+                validate_plan(data, self.repositories)
+            except Stop as error:
+                raise Stop(f"{error}\nIn {job['name']}, ask the lead to correct {path} for the same brief. "
+                           f"Then run herdteam resume {self.s['id']}. Resume alone rereads the same report.") from error
         elif role in WRITERS:
             require(status == "OK" and nonempty(data.get("evidence")), f"Missing worker evidence or failure at {path}")
             require(type(data.get("more")) is bool, f"Set more to true or false in {path}")

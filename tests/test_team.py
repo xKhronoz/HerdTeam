@@ -399,6 +399,32 @@ class WorkspaceTests(WorkflowFixture):
         self.assertEqual(resumed.s["candidate"], job["sha"])
         self.assertEqual([b["role"] for b in self.agents.briefs].count("qa"), 1)
 
+    def test_empty_lead_plan_explains_recovery_without_replaying_the_prompt(self):
+        team = ht.launch(self.args)
+        team.dispatch("r0-lead", "lead", team.s["base"], {"failure": None})
+        job = team.s["jobs"]["r0-lead"]
+        result = Path(job["result"])
+        plan = ht.read(result)
+        self.assertIn("return BLOCKED", ht.read(Path(job["brief"]))["instructions"])
+        for waves in ([], None, [[]]):
+            ht.save(result, dict(plan, waves=waves))
+            with self.assertRaises(ht.Stop) as error:
+                ht.Team(team.root).execute()
+            for expected in ("writer assignments", "committed HEAD", "BLOCKED", job["name"],
+                             str(result), "herdteam resume " + team.s["id"]):
+                self.assertIn(expected, str(error.exception))
+            self.assertNotIn("reply", ht.read(team.state)["jobs"]["r0-lead"])
+            self.assertEqual(len(self.agents.briefs), 1)
+            ht.clean(team.tree, team.s["base"])
+        ht.save(result, dict(plan, status="BLOCKED", summary="Missing source edits"))
+        with self.assertRaisesRegex(ht.Stop, "Missing source edits"):
+            ht.Team(team.root).execute()
+        ht.save(result, plan)
+        resumed = ht.Team(team.root)
+        resumed.execute()
+        self.assertIn("candidate", resumed.s)
+        self.assertEqual([b["role"] for b in self.agents.briefs].count("lead"), 1)
+
     def test_workspace_rejects_extra_and_swapped_checkouts(self):
         team = self.launch_cli("run", "--auto")
         lead = team.root / "lead"
