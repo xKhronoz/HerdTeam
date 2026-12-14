@@ -1,0 +1,287 @@
+import argparse
+import copy
+from importlib.util import module_from_spec, spec_from_loader
+from importlib.machinery import SourceFileLoader
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import unittest
+from unittest.mock import patch
+
+root = Path(__file__).resolve().parents[1]
+loader = SourceFileLoader("team", str(root / "herdteam"))
+ht = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(ht)
+
+PLAN = dict(goal="Greet by name", contract="greet(name) returns a string",
+            acceptance=["Correct output"], checks=["Smoke test"], baseline="OK", security=True,
+            waves=[[dict(role="backend", task="Implement greet", owns=["api.py"]),
+                    dict(role="frontend", task="Update UI", owns=["view.txt"])],
+                   [dict(role="tests", task="Test integrated code", owns=["check.py"])]])
+
+
+class SimulatedAgents:
+    """Implement Herdr's JSON response envelope locally. No sessions or models are started."""
+    def __init__(self):
+        self.calls = []
+        self.panes = []
+        self.briefs = []
+        self.qa = "pass"
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append(args)
+        action = args[:2]
+        if action == ("tab", "create"):
+            assert "--no-focus" in args
+            self.panes.append(args[args.index("--cwd") + 1])
+            return dict(root_pane=dict(pane_id=f"w7:p{len(self.panes)}"))
+        if action == ("agent", "start"):
+            assert args[4] in {"codex", "agy"} and "--add-dir" in args
+            assert len(args[2]) <= 32
+            return {"agent": {}}
+        if action == ("agent", "wait"):
+            return {"agent": {"state": "idle"}}
+        if action != ("agent", "prompt"):
+            raise AssertionError(args)
+        path = Path(json.loads(re.search(r'at (".*")\. Follow', args[3])[1]))
+        brief = ht.read(path)
+        self.briefs.append(brief)
+        reply = dict(sha=brief["candidate_sha"], summary="Done", status="OK")
+        tree = Path(brief["checkout"])
+        role = brief["role"]
+        if role == "lead":
+            plan = copy.deepcopy(PLAN)
+            if brief["context"]["failure"]:
+                plan["waves"] = [[plan["waves"][0][0]]]
+            reply.update(plan)
+        elif role in ht.WRITERS:
+            file = brief["context"]["assignment"]["owns"][0]
+            if role == "tests":
+                assert (tree / "api.py").exists() and (tree / "view.txt").exists()
+                content = "from api import greet\nassert greet('world') == 'Hello world'\n"
+            elif role == "backend":
+                content = "def greet(name): return 'Hello ' + name\n"
+                if brief["context"]["feedback"]:
+                    content += "# Corrected\n"
+            else:
+                assert not (tree / "api.py").exists()
+                content = "Hello world\n"
+            (tree / file).write_text(content)
+            reply.update(files=[file], evidence="local")
+        elif role == "qa":
+            ht.command(ht.sys.executable, "-B", "check.py", cwd=tree)
+            reply.update(coverage="Greeting verified", results=[
+                dict(check="Smoke test", command="python3 -B check.py", exit=0, evidence="passed")])
+            if self.qa == "fail-once":
+                reply.update(status="FAIL", summary="repair required")
+                self.qa = "pass"
+            elif self.qa == "bad-sha":
+                reply.update(sha="wrong")
+            elif self.qa == "missing":
+                reply.update(results=[])
+            elif self.qa == "blocked":
+                reply.update(status="BLOCKED", summary="Needs approval")
+            elif self.qa == "edits":
+                (tree / "extra.txt").write_text("surprise")
+        elif role == "release":
+            reply.update(title="Greet by name", body="New greeting")
+        else:
+            reply.update(findings=[])
+        ht.save(Path(brief["result_path"]), reply)
+        return {"agent": {"state": "working"}}
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve() / "with spaces"
+        self.repo = self.base / "source"
+        self.repo.mkdir(parents=True)
+        before = Path.cwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(self.repo)
+        self.agents = SimulatedAgents()
+        for p in [
+            patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                                    "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w7"}),
+            patch.object(ht, "STATE", self.base / "runs"),
+            patch.object(ht, "model_catalog", return_value={"gpt-6.3-astra", "gemini-4-neon-high"}),
+            patch.object(ht, "herdr", self.agents),
+            patch.object(ht.shutil, "which", return_value="mock"),
+            patch("builtins.print"),
+        ]:
+            p.start()
+            self.addCleanup(p.stop)
+        ht.git(self.repo, "init", "-b", "main")
+        ht.git(self.repo, "config", "user.name", "Offline Test")
+        ht.git(self.repo, "config", "user.email", "offline@example.invalid")
+        (self.repo / "README.md").write_text("Hello\n")
+        ht.git(self.repo, "add", "README.md")
+        ht.git(self.repo, "commit", "-m", "Baseline")
+        (self.repo / "local only").write_text("retain me")
+        self.args = argparse.Namespace(cmd="run", lead=None, prompt="example", issue=None, approve=False, minutes=1,
+                                       parallel=3, repairs=1, security=False)
+
+    def test_complete(self):
+        team = ht.launch(self.args)
+        team.execute()
+        self.assertEqual(ht.git(self.repo, "branch", "--show-current"), "main")
+        self.assertEqual((self.repo / "local only").read_text(), "retain me")
+        self.assertFalse((self.repo / "api.py").exists())
+        self.assertNotIn("local only", ht.git(team.tree, "ls-files"))
+        self.assertIn(team.s["candidate"], (team.root / "pr.md").read_text())
+        self.assertEqual({b["role"] for b in self.agents.briefs},
+                         {"lead", "backend", "frontend", "tests", "qa", "review", "review-codex", "security", "release"})
+        self.assertEqual(len({b["candidate_sha"] for b in self.agents.briefs[-5:]}), 1)
+        stages = [(c[1], c[2].split("-")[-1]) for c in self.agents.calls if c[0] == "agent"]
+        self.assertLess(stages.index(("prompt", "frontend")), stages.index(("wait", "backend")))
+        count = len(self.agents.calls)
+        ht.Team(team.root).execute()
+        self.assertEqual(len(self.agents.calls), count)
+        with patch("builtins.input", return_value=team.s["id"]):
+            ht.cleanup(team)
+        self.assertEqual(ht.git(self.repo, "rev-parse", team.s["branch"]), team.s["candidate"])
+        self.assertFalse(team.tree.exists())
+
+    def test_repair_reverifies(self):
+        self.agents.qa = "fail-once"
+        team = ht.launch(self.args)
+        team.execute()
+        jobs = team.s["jobs"]
+        self.assertNotEqual(jobs["r0-qa"]["sha"], jobs["r1-qa"]["sha"])
+        self.assertNotIn("r0-review", jobs)
+        self.assertEqual(jobs["r0-lead"]["pane"], jobs["r1-lead"]["pane"])
+        self.assertEqual(jobs["r1-review"]["sha"], team.s["candidate"])
+
+    def test_block_resume(self):
+        self.agents.qa = "blocked"
+        team = ht.launch(self.args)
+        with self.assertRaisesRegex(ht.Stop, "Needs approval"):
+            team.execute()
+        self.assertFalse((team.root / "pr.md").exists())
+        path = Path(team.s["jobs"]["r0-qa"]["result"])
+        ht.save(path, dict(ht.read(path), status="OK"))
+        ht.Team(team.root).execute()
+        self.assertEqual([b["role"] for b in self.agents.briefs].count("qa"), 1)
+
+    def test_pause_before_code(self):
+        self.args.approve = True
+        team = ht.launch(self.args)
+        with patch("builtins.input", return_value="n"), self.assertRaises(ht.Stop):
+            team.execute()
+        self.assertEqual(list(team.s["jobs"]), ["r0-lead"])
+
+    def test_no_evidence(self):
+        self.agents.qa = "missing"
+        with self.assertRaisesRegex(ht.Stop, "QA evidence"):
+            ht.launch(self.args).execute()
+
+    def test_stale_sha(self):
+        self.agents.qa = "bad-sha"
+        with self.assertRaisesRegex(ht.Stop, "Wrong result SHA"):
+            ht.launch(self.args).execute()
+
+    def test_changed_qa_checkout(self):
+        self.agents.qa = "edits"
+        with self.assertRaisesRegex(ht.Stop, "Unexpected edits"):
+            ht.launch(self.args).execute()
+
+    def test_repair_limit(self):
+        self.agents.qa = "fail-once"
+        self.args.repairs = 0
+        team = ht.launch(self.args)
+        with self.assertRaisesRegex(ht.Stop, "Repair limit"):
+            team.execute()
+        self.assertNotIn("release", team.s["jobs"])
+
+    def test_ownership_before_commit(self):
+        team = ht.launch(self.args)
+        tree = team.checkout("scope-test", team.s["base"])
+        job = dict(owns=["file.txt"], role="docs")
+        (tree / "file.txt").write_text("expected")
+        (tree / "other.txt").write_text("extra")
+        with self.assertRaisesRegex(ht.Stop, "Outside assignment"):
+            ht.commit_work(tree, team.s["base"], job, dict(files=["file.txt"]))
+        self.assertEqual(ht.git(tree, "diff", "--cached"), "")
+
+    def test_rename_and_literal_path(self):
+        team = ht.launch(self.args)
+        tree = team.checkout("rename-test", team.s["base"])
+        (tree / "README.md").rename(tree / "read me!.md")
+        files = ["README.md", "read me!.md"]
+        sha = ht.commit_work(tree, team.s["base"], dict(owns=files, role="docs"),
+                             dict(files=files, summary="Rename"))
+        self.assertEqual(ht.changes(tree, team.s["base"], sha), set(files))
+
+    def test_public_github_issue(self):
+        import io
+        ht.git(self.repo, "remote", "add", "origin", "https://github.com/local/repo.git")
+        payload = dict(html_url="https://github.com/local/repo/issues/30", title="Title", body="hello")
+        with patch.object(ht.shutil, "which", return_value=None), patch(
+            "urllib.request.urlopen", return_value=io.BytesIO(json.dumps(payload).encode())
+        ) as get:
+            self.assertEqual(ht.issue_text(self.repo, 30)["title"], "Title")
+            self.assertEqual(get.call_args.args[0].full_url, "https://api.github.com/repos/local/repo/issues/30")
+
+    def test_demo_baseline(self):
+        prompt = ht.make_demo()
+        self.assertIn("Guest", prompt)
+        self.assertEqual(ht.git(Path.cwd(), "remote"), "")
+        self.assertEqual(ht.git(Path.cwd(), "status", "--porcelain"), "")
+        ht.command(ht.sys.executable, "-B", "-m", "unittest")
+
+    def test_startup_pause(self):
+        team = ht.launch(self.args)
+        def blocked(*args, **kwargs):
+            if args[:2] == ("agent", "start"):
+                raise ht.Stop("agent_not_ready")
+            if args[:2] == ("agent", "wait"):
+                raise ht.Stop("timeout")
+            return self.agents(*args, **kwargs)
+        with patch.object(ht, "herdr", blocked), self.assertRaisesRegex(ht.Stop, "timeout"):
+            team.execute()
+        ht.Team(team.root).execute()
+        self.assertEqual([b["role"] for b in self.agents.briefs].count("lead"), 1)
+
+    def test_issue(self):
+        ht.git(self.repo, "remote", "add", "origin", "git@github.com:local/repo.git")
+        real = ht.command
+        def fake_gh(*args, **kwargs):
+            if args[0] == "gh":
+                self.assertIn("github.com/local/repo", args)
+                return json.dumps(dict(title="example", body="B", url="https://github.com/local/repo/issues/42"))
+            return real(*args, **kwargs)
+        with patch.object(ht, "command", fake_gh):
+            self.assertEqual(ht.issue_text(self.repo, 42)["body"], "B")
+
+
+class Validation(unittest.TestCase):
+    def test_scopes(self):
+        for path in ("backend/../src", "api.py/sub", "API.py", "src/*", ".", "/tmp", ".git", "aa\\bb"):
+            plan = copy.deepcopy(PLAN)
+            plan["waves"][0][1]["owns"] = [path]
+            with self.subTest(path=path), self.assertRaises(ht.Stop):
+                ht.validate_plan(plan)
+        for path in ("webui/test", "web/.env", "web/id_rsa"):
+            with self.assertRaises(ht.Stop):
+                ht.check_scope({path}, ["web"])
+
+    def test_model_fallback(self):
+        roles = ht.route(ht.read(ht.CONFIG), {"gemini-4-hydrogen-high"})
+        self.assertEqual(roles["frontend"]["selected"], "gemini-4-hydrogen-high")
+        self.assertNotIn("--model", ht.flags(roles["lead"], ht.HOME))
+        for role in roles.values():
+            self.assertNotIn("--dangerously-skip-permissions", ht.flags(role, ht.HOME))
+
+    def test_switch_lead(self):
+        roles = ht.route(ht.read(ht.CONFIG), {"gemini-4-carbon-high"}, "agy")
+        self.assertEqual(roles["lead"]["kind"], "agy")
+        self.assertIn("gemini-4-carbon-high", ht.flags(roles["lead"], ht.HOME))
+        self.assertEqual(roles["backend"]["kind"], "codex")
+
+    def test_outside_herdr(self):
+        with patch.dict(os.environ, {"HERDR_ENV": ""}), self.assertRaises(ht.Stop):
+            ht.inside()

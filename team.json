@@ -1,0 +1,66 @@
+{
+  "models": {
+    "astra": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
+    "sol": ["gpt-6.2-sol", "gpt-6.3-astra"],
+    "neon": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"],
+    "carbon": ["gemini-4-carbon-high", "gemini-4-neon-high", "gemini-4-hydrogen-high"],
+    "hydrogen": ["gemini-4-hydrogen-medium", "gemini-4-neon-medium", "gemini-3.8-flash"]
+  },
+  "roles": {
+    "lead": {
+      "kind": "codex", "model": "astra", "effort": "high",
+      "skills": ["agentic-engineering-guidelines", "grill-me"],
+      "mission": "Own requirements, architecture, assignments and repairs. Read the repo guidance, map entry points, and find and run safe baseline checks. Resolve ordinary choices. Ask the user in this tab about material gaps. Use grill-me only if the user wants a design interview. Keep the interface explicit and define objective acceptance checks. Do not implement."
+    },
+    "backend": {
+      "kind": "codex", "model": "sol", "effort": "high",
+      "skills": ["agentic-engineering-guidelines", "modern-python", "sharp-edges"],
+      "mission": "Implement application logic and APIs. Preserve compatibility, authorization, validation, transaction boundaries, migrations and error semantics. Verify the assigned interface with focused tests."
+    },
+    "frontend": {
+      "kind": "agy", "model": "neon",
+      "skills": ["frontend-design-studio", "interface-polish"],
+      "mission": "Implement UI and interaction against the agreed contract. Reuse the design system. Cover loading, empty, error and success states, keyboard flow and small viewports. Use a browser when available and distinguish mock results from live integration."
+    },
+    "platform": {
+      "kind": "codex", "model": "astra", "effort": "high",
+      "skills": ["devcontainer-setup", "agentic-actions-auditor", "supply-chain-risk-auditor"],
+      "mission": "Own local tooling, containers, CI, infrastructure definitions and observability. Keep permissions narrow, changes reversible and environments separate. Validate locally without connecting to live infrastructure or running apply, deploy or publish commands."
+    },
+    "tests": {
+      "kind": "agy", "model": "neon",
+      "skills": ["property-based-testing"],
+      "mission": "Write independent regression and acceptance tests from the contract. Exercise failure cases, permissions, boundaries and retries. Show how the test catches the bug when possible. Do not change production code or weaken existing assertions."
+    },
+    "docs": {
+      "kind": "agy", "model": "hydrogen",
+      "skills": ["unslop"],
+      "mission": "Document the user-visible change, working examples, configuration defaults and migration or recovery steps as applicable. Check examples against the implementation and avoid unsupported promises."
+    },
+    "qa": {
+      "kind": "agy", "model": "neon",
+      "skills": ["interface-polish", "post-patch-validation"],
+      "mission": "Verify the integrated commit independently. Execute each required check locally and report its exit code and concise evidence. Exercise real interactions and browser flows for UI changes if available. Mark unavailable, mock-only or incomplete required checks BLOCKED. Never edit code or update snapshots."
+    },
+    "review": {
+      "kind": "agy", "model": "carbon",
+      "skills": ["sharp-edges", "differential-review"],
+      "mission": "Independently read the complete base-to-candidate diff, affected callers, spec and QA evidence. Check correctness, compatibility, data integrity, security and gaps in coverage. Return concrete file and line findings, impact and required correction. No edits."
+    },
+    "review-codex": {
+      "kind": "codex", "model": "astra", "effort": "high",
+      "skills": ["sharp-edges", "differential-review"],
+      "mission": "Independently review the full base-to-candidate diff, affected callers, spec and QA evidence. Check user flows, contracts, correctness, security and missing regression cases. Report file and line, impact and required correction. No edits."
+    },
+    "security": {
+      "kind": "codex", "model": "astra", "effort": "xhigh",
+      "skills": ["differential-review", "agentic-actions-auditor", "supply-chain-risk-auditor"],
+      "mission": "Conduct a defensive review of changed trust boundaries, authorization, secret handling, CI permissions, dependencies and data exposure. Check controls and regression tests. Give evidence and remediation by file and line. Do not access secrets, probe remote services or modify files."
+    },
+    "release": {
+      "kind": "codex", "model": "sol", "effort": "medium",
+      "skills": ["handoff", "unslop"],
+      "mission": "Read the final diff and supplied evidence. Draft a short human-readable PR title and Markdown body with intent, changes, acceptance coverage, limitations and rollback notes. The controller appends exact SHA and checks. Do not push, open a PR or change files in the repository."
+    }
+  }
+}
