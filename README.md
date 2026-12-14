@@ -56,6 +56,19 @@ flowchart TD
 
 Codex leads by default. Use `--lead agy` to switch. Only assigned specialists launch. Each batch starts at one commit, with disjoint ownership for simultaneous edits. QA and review check the same candidate. The [full guide](docs/Herdr-Team-Guide.md) covers model preferences, skills, approval gates, recovery and cleanup.
 
+## Incremental commits
+
+HerdTeam gives each writer the [incremental-commits skill](skills/incremental-commits/SKILL.md). The writer checks one change and supplies a scoped subject and an explanation. The supervisor validates and commits the change before the same writer starts its next increment.
+
+```text
+fix(audit): preserve the project filter in CSV exports
+
+The export path dropped the active project filter and returned unrelated
+rows. Reuse the list query so the download matches the visible results.
+```
+
+Inspect the commit sequence with `herdteam status RUN_ID`. The [commit guide](docs/Herdr-Team-Guide.md#incremental-commits) covers splitting work, breaking changes and resuming a handoff.
+
 ## Local verification
 
 ```sh

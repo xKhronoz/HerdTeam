@@ -96,13 +96,46 @@ Only the assigned writers launch. Even a single-writer job gets a separate QA se
 
 To change model priority or role instructions across repositories, edit the installed `team.json` or set `HERDTEAM_CONFIG` to the absolute path of a custom copy. A single role can use an explicit model ID, for example `HERDTEAM_MODEL_BACKEND=gpt-6.3-astra herdteam run "Trace and fix the retry bug"`. Use `default` to omit the flag. Use underscores for role names with hyphens. Confirm IDs with `agy models` or the Codex model picker. Model routing is frozen per run.
 
-Skill names in the configuration are suggestions. The supervisor sends existing local SKILL.md paths from `~/.agents/skills`, `~/.gemini/config/skills` or `~/.codex/skills`. Agents use them only when relevant and accessible. This avoids copying personal skills into a project or rewriting discovery settings. A provider can request read permission. Browser checks require an available browser tool and a runnable application.
+HerdTeam includes the incremental commit instructions in every writer brief, even with a custom team configuration. Other skill names in the configuration are suggestions. The supervisor sends existing local SKILL.md paths from `~/.agents/skills`, `~/.gemini/config/skills` or `~/.codex/skills`. Agents use them only when relevant and accessible. This avoids copying personal skills into a project or rewriting discovery settings. A provider can request read permission. Browser checks require an available browser tool and a runnable application.
+
+## Incremental commits
+
+The [incremental-commits skill](../skills/incremental-commits/SKILL.md) applies to backend, frontend, platform, test and documentation writers on either provider. It ships with the installation. No global skill configuration is required. The lead, QA, security, reviewers and release writer have no commit handoff.
+
+**Split by purpose.** Keep a fix and its focused regression test together when one writer owns both. Split independent changes that reviewers might revert separately. A small assignment can end after one commit. A writer can edit the same file again in a later increment.
+
+Each commit has a scoped subject, a blank line and a body that explains the underlying problem and the effect of the change. HerdTeam requires a scope and a body in addition to the [Conventional Commits format](https://www.conventionalcommits.org/en/v1.0.0/). The subject uses a lowercase type and component scope, an imperative description, at most 72 characters and no final period. Use one of `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `style`, `chore` or `revert`. Mark an incompatible change with `!` and include a separate `BREAKING CHANGE:` footer with migration steps.
+
+A backend writer might first introduce a reusable query, then add CSV export in the same module.
+
+```text
+refactor(audit): share the project-scoped query
+
+The list view owns the project and date filters. Extract the query so
+new consumers can reuse the same access rules.
+```
+
+```text
+feat(audit): export filtered events as CSV
+
+Operators need a downloadable copy of their filtered results. Stream
+rows from the shared query to keep the export within the active project.
+```
+
+**How the handoff works**
+
+1. The agent finishes the current increment, runs a focused check and leaves the edits unstaged. It returns the current checkout SHA, changed paths, evidence, `commit.subject`, `commit.body` and a Boolean `more` in its JSON report.
+2. The supervisor checks the SHA, owned files, subject syntax, body and whitespace. The agent and reviewer judge message accuracy. A malformed report pauses the run. Correct the report in the writer tab and use `herdteam resume RUN_ID`.
+3. With `more: true`, the supervisor commits locally and sends a fresh brief with the new SHA to that same tab. With `more: false`, it commits the last change and closes the assignment. Reviewers and QA receive the integrated candidate after all assignments finish.
+4. Run `herdteam status RUN_ID` to inspect the subjects and commit IDs. The supervisor records the original and integrated IDs in `run.json`. The IDs can differ after cherry-picking. In the candidate checkout, use `git log -n 10 --format=full` to inspect the bodies.
+
+Finish any runs that used the older, single-commit report format before upgrading.
 
 ## How a run moves through the team
 
 1. **Plan.** The lead inspects the code and baseline, specifies acceptance criteria and checks, and groups assignments by dependency. Parallel roles must have disjoint literal file or directory paths.
 2. **Build.** Each writer gets a detached Git worktree at the batch's starting commit. The supervisor sends a short Herdr prompt referencing a private brief. A structured result file and a settled CLI are both required. Terminal idle status alone never counts as success.
-3. **Integrate.** The supervisor checks changed paths against declared ownership and the writer's report, stages the listed files, runs whitespace checks, commits each assignment locally and cherry-picks it onto `feat/herdr-<run-id>`. Conflicts halt integration. A later batch receives the updated commit.
+3. **Integrate.** The supervisor checks changed paths against declared ownership and the writer's report, stages the listed files, runs whitespace checks, commits each increment locally and cherry-picks the ordered commits onto `feat/herdr-<run-id>`. Conflicts halt integration. A later batch receives the updated commit.
 4. **Verify.** QA reports each required check, command or manual action, observed result and exit status. The reviewer receives the same commit and QA report. A failure goes to the original lead for a bounded correction and fresh verification. An unavailable check blocks progress.
 5. **Deliver.** The supervisor checks for a clean candidate, matching commit IDs and passing verdicts. It runs `git diff --check` and saves `pr.md` and `title.txt` outside the repository. Review the actual diff and evidence before publication. Test evidence is reported by the QA agent. The supervisor validates its structure and commit ID, without independently repeating every test. Remote CI remains a separate check.
 
