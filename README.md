@@ -78,6 +78,17 @@ herdteam run --security --approve --parallel 2 "Add project-level roles"
 
 The supervisor stays in the original shell. Use the tab ending in `-lead` for design decisions. Running `herdteam run` without a prompt lets you discuss the request there first.
 
+### Clean up a stopped run
+
+Stop the supervisor and close the run's agent tabs. Replace `RUN_ID` with the eight-character ID printed at startup.
+
+```sh
+herdteam cleanup RUN_ID --dry-run
+herdteam cleanup RUN_ID
+```
+
+For a finished run, type the ID when prompted. For an unfinished run, type `abandon RUN_ID` only if you're done with it. Cleanup removes clean worktrees and keeps the branch and run records. To continue working instead, use [resume](docs/Herdr-Team-Guide.md#inspect-resume-and-clean-up) before closing your agents.
+
 ### GitHub and GitLab
 
 `herdteam run --issue 42` reads issue #42 from the current project's `origin`. GitLab subgroups are supported. Use the issue number shown in that project.

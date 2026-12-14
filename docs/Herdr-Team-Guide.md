@@ -95,7 +95,7 @@ The original shell is the supervisor. Look for the tab ending in `-lead` to talk
 
 ## Uninstall or upgrade
 
-Finish active runs and close their agent tabs before maintenance. To remove the clean worktrees of a completed run, use `herdteam cleanup RUN_ID` before uninstalling. Review dirty worktrees and incomplete runs separately.
+Finish active runs and close their agent tabs before maintenance. To remove clean worktrees before uninstalling, [preview and confirm cleanup](#inspect-resume-and-clean-up). Upgrades and uninstallation leave the run directory intact.
 
 ### First upgrade from a two-script installation
 
@@ -283,7 +283,6 @@ Use the eight-character run ID printed in the supervisor tab.
 ```sh
 herdteam status a1b2c3d4
 herdteam resume a1b2c3d4
-herdteam cleanup a1b2c3d4
 ```
 
 Reports, briefs, the candidate worktree and `run.json` live under `~/.local/state/herdr-team/<run-id>/` by default. Set `HERDTEAM_HOME` to a private directory outside your repositories to relocate future runs. Keep that setting consistent when resuming.
@@ -291,8 +290,29 @@ Reports, briefs, the candidate worktree and `run.json` live under `~/.local/stat
 - A blocked agent needs attention in its own tab. Resolve the prerequisite, then ask it to complete the same brief and replace its blocked result. Resume from the original Herdr workspace. The supervisor reuses accepted reports and worktree commits.
 - If startup timed out, inspect the tab and finish sign-in or trust review. If prompt delivery is uncertain, check its history before pasting the displayed prompt once. Never blindly submit a second copy.
 - If the candidate changed, a conflict occurred, an agent exited before reporting, or the original session was lost, inspect the saved worktrees and reports before recovering manually. Resume depends on live session identities for outstanding work. Abrupt interruption during a Git write can require manual reconciliation.
-- Stop the supervisor with Ctrl+C. This leaves its tabs, processes and edits in place. Close finished agent tabs yourself. Cleanup asks for the run ID, accepts completed runs only and refuses dirty or ignored files. It keeps the local feature branch and reports. Worktree dependencies, ignored build outputs and caches may need attention first.
 - To publish later, inspect `git status`, the exact branch, commit and intended remote in the candidate checkout. Check for an existing pull request or merge request, then use your normal GitHub or GitLab workflow with the generated title and body. If code changes, repeat verification.
+
+### Retire a finished or unfinished run
+
+If you intend to resume, keep the agent sessions open and skip cleanup. Otherwise, stop any running supervisor with Ctrl+C in its original tab and close this run's agent tabs. Ctrl+C alone leaves the agents running.
+
+```sh
+herdteam cleanup a1b2c3d4 --dry-run
+herdteam cleanup a1b2c3d4
+```
+
+The preview lists the worktrees and retained branch. Cleanup checks for an active supervisor. For unfinished runs it also checks for named agents in the current Herdr session when available. If Herdr is unreachable, verify the listed tabs are closed yourself.
+
+| Run state | Type when prompted | Result |
+| --- | --- | --- |
+| Completed | `a1b2c3d4` | Remove clean worktrees and keep the branch, draft and reports. |
+| Unfinished, including a demo waiting for its first plan | `abandon a1b2c3d4` | End the run and remove clean worktrees. Keep the branch and run records. Resume is no longer available. |
+
+Any other answer cancels. A demo's original sample repository remains in the `demos` directory. Cleanup never deletes the source repository or the feature branch.
+
+If cleanup stops, inspect the named worktree with `git -C "/path/to/worktree" status --ignored`. Preserve any edits, untracked files and ignored build outputs you need. For a detached commit that has no local branch, create a branch at that commit before retrying, for example `git -C "/path/to/worktree" branch saved-work HEAD`. If cleanup was interrupted after removing some worktrees, rerun the same cleanup command to finish.
+
+Older versions report “Retaining unfinished worktrees” even when the checkouts are clean. Run `herdteam upgrade`, then preview the same run ID again.
 
 ## Trust and verification
 
