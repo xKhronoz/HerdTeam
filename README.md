@@ -4,14 +4,38 @@ Give one lead a prompt or GitHub issue. HerdTeam coordinates OpenAI Codex and Go
 
 [Full guide](docs/Herdr-Team-Guide.md) · [15 bundled skills](skills/README.md) · [Agent and model configuration](team.json)
 
+## Requirements
+
+Install these tools separately and make sure your shell can find them on `PATH`. HerdTeam requires **both agent CLIs** for live runs, regardless of which one leads.
+
+| Required tool | Purpose and setup | Check |
+| --- | --- | --- |
+| [Python](https://www.python.org/downloads/macos/) 3.10+ | Runs the supervisor and the Python code inside `install.sh` for installation, upgrades and removal. | `python3 --version` |
+| [Git](https://git-scm.com/downloads/mac) 2.31+ | Creates worktrees and local commits. Configure your Git name and email for your projects. | `git --version` |
+| [Herdr TUI](https://herdr.dev/tui/docs/install/) | Opens agent tabs. Check that `--kind` lists both `codex` and `agy`. | `herdr agent start --help` |
+| [OpenAI Codex CLI](https://developers.openai.com/codex/cli/) | Sign in with `codex login`. | `codex login status` |
+| [Google Antigravity CLI](https://antigravity.google/docs/install/?tab=cli) | Sign in with `agy login`. | `agy login --status` |
+
+**Optional tools.** [GitHub CLI](https://cli.github.com/) (`gh`) is required only for private GitHub issue lookup. If installed, HerdTeam uses it for public issues too. Some [skill helpers](skills/README.md#using-the-bundle) require Python 3.11+. The core installer and supervisor use only the Python standard library.
+
 ## Install on macOS
 
-Use Python 3.10 or later, Git, Herdr, and the signed-in `codex` and `agy` CLIs. GitHub CLI is optional for public issues and required for private issue lookup.
+With [Homebrew](https://brew.sh/), install any missing tools and sign in to both providers. Skip tools and logins you already have. See the [setup guide](docs/Herdr-Team-Guide.md#requirements-and-setup) for verification and GitHub access.
+
+```sh
+brew install python3 git herdr
+brew install --cask codex antigravity-cli
+codex login
+agy login
+```
+
+Clone HerdTeam and run the installer. The `export` line makes the default launcher available in this terminal.
 
 ```sh
 git clone https://github.com/xKhronoz/HerdTeam.git
 cd HerdTeam
 sh install.sh install
+export PATH="$HOME/.local/bin:$PATH"
 herdteam doctor
 herdr
 ```

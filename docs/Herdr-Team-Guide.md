@@ -4,17 +4,85 @@ Give one lead a task in a Git repository. The lead chooses who works on it, agre
 
 The target is a **local feature branch with an evidence-backed PR description**. You decide whether to publish. The program has no push, merge, deployment or issue-comment command.
 
-## First run on macOS
+## Requirements and setup
 
-From the root of your HerdTeam checkout, run these commands in Terminal.
+These instructions cover macOS. The installer uses `/bin/sh` and Python 3.10+ with the standard library, including `fcntl`. Keep `python3` available for upgrades and uninstallation too. No `pip install` step is needed.
+
+### Install the command-line tools
+
+If you use [Homebrew](https://brew.sh/), install the missing packages from this list. You can also use the installation links in the [requirements table](../README.md#requirements).
 
 ```sh
+brew install python3 git herdr
+brew install --cask codex antigravity-cli
+```
+
+Check the tools in the shell you will use to start Herdr.
+
+```sh
+python3 --version
+git --version
+herdr --version
+herdr agent start --help
+codex --version
+agy --version
+```
+
+- Use Git 2.31+ for worktrees and the [absolute Git paths](https://git-scm.com/docs/git-rev-parse/2.31.0) used during conflict recovery.
+- Use [Herdr TUI](https://herdr.dev/tui/docs/install/). Its [agent commands](https://herdr.dev/tui/docs/cli-reference/) must support `start`, `prompt` and `wait`. Look for both `codex` and `agy` under `--kind` in the help output.
+- The Homebrew casks [codex](https://formulae.brew.sh/cask/codex) and [antigravity-cli](https://formulae.brew.sh/cask/antigravity-cli) provide the `codex` and `agy` executables. Both must be available on `PATH` inside Herdr, even with `--lead agy`. If a command is missing, check your shell's `PATH` and open a new terminal after correcting it.
+
+### Sign in to both providers
+
+Run each login command once if needed. Follow the prompts for [Codex](https://developers.openai.com/codex/cli/reference/) and [Antigravity](https://antigravity.google/docs/install/?tab=cli). Live runs need network access and available model quota on both accounts.
+
+```sh
+codex login
+agy login
+```
+
+Check the sign-ins independently. `herdteam doctor` reports installed tools, integration status, model choices and skills. It cannot confirm account access or remaining quota.
+
+```sh
+codex login status
+agy login --status
+```
+
+### Prepare your own repository
+
+You can skip this step for `herdteam demo`, which creates a separate project with its own Git identity. For a real task, run these checks in the target repository.
+
+```sh
+git rev-parse --verify HEAD
+git var GIT_AUTHOR_IDENT
+git var GIT_COMMITTER_IDENT
+```
+
+The repository needs at least one commit and a valid Git identity. If the identity checks fail, set `git config user.name "Your Name"` and `git config user.email "you@example.com"` in that repository with your own details. A text brief works without a GitHub remote.
+
+### Optional tools
+
+- **GitHub issues.** `--issue` uses the repository's GitHub.com `origin`. For private issues, install [GitHub CLI](https://cli.github.com/) with `brew install gh`, run [`gh auth login`](https://cli.github.com/manual/gh_auth_login) and verify with `gh auth status`. Use an account with access to the repository. If `gh` is on `PATH`, HerdTeam uses it for all issue lookups. Without it, only public issues are available.
+- **Skills and project checks.** The bundled patch validation and supply chain helpers require Python 3.11+. Install the project's runtimes, dependencies and test tools as needed. Browser checks and container tasks also need their respective tools. See the [skill directory](../skills/README.md#using-the-bundle).
+
+## First run on macOS
+
+If you already cloned HerdTeam, start at `sh install.sh install` in your checkout. Otherwise, run the full block in Terminal.
+
+```sh
+git clone https://github.com/xKhronoz/HerdTeam.git
+cd HerdTeam
 sh install.sh install
+export PATH="$HOME/.local/bin:$PATH"
 herdteam doctor
 herdr
 ```
 
-Then run this **inside a Herdr shell**. It uses your signed-in accounts and consumes model quota.
+The installer places the launcher, configuration and skills in `~/.local/share/herdr-team` and links `~/.local/bin/herdteam`. The `export` line applies to the current shell. If needed, add it to your shell startup file, such as `~/.zshrc`, for future terminals. Keep the checkout for upgrades.
+
+Before starting Herdr, `Herdr shell: False` in the doctor output is expected. Inside a Herdr shell tab, run `herdteam doctor` again. Check for `Herdr shell: True` and resolve any missing required commands.
+
+Run the demo in that same tab. It uses your signed-in accounts and consumes model quota.
 
 ```sh
 herdteam demo
@@ -23,8 +91,6 @@ herdteam demo
 The demo creates a tiny Python project with no remote, asks Codex to fix blank greetings and Antigravity to write tests, and exercises integration, QA and review. The starting repository stays on `main`. If the demo passes, the terminal prints the separate candidate checkout, commit ID and PR description. Run `python3 -B -m unittest -v` in that checkout for a direct check.
 
 The original shell is the supervisor. Look for the tab ending in `-lead` to talk with the lead. Keep the supervisor running. The other tabs open in the background. Use Herdr to inspect any tab asking for trust, sign-in, permission or a decision. A CLI may prompt for each new worktree. Only trust repositories and actions you recognize.
-
-Requirements are Python 3.10+, Git with an author identity for your own projects, Herdr with `agent start` support for `codex` and `agy`, and both signed-in CLIs on the shell PATH. The installer places the launcher, configuration and all role skills in `~/.local/share/herdr-team` and links `~/.local/bin/herdteam`. Add `~/.local/bin` to PATH if necessary. Your shell, provider configuration and global skills stay unchanged. Keep the source checkout for future upgrades.
 
 ## Uninstall or upgrade
 
@@ -71,7 +137,7 @@ herdteam run --lead agy "Make the settings page usable on a phone."
 herdteam run --approve --security "Add read-only project members."
 ```
 
-Each line starts a separate run. To talk first, enter `herdteam run` with no prompt and switch to the lead tab. Supply issue numbers for the repository's GitHub.com `origin`. Issue intake reads the title and body. It does not import comments. Without `gh`, lookup uses the public GitHub REST API. For private issues, install GitHub CLI and run `gh auth login` first, or paste the relevant requirements directly. For GitLab, Jira and other hosts, give the lead a text brief.
+Each line starts a separate run. To talk first, enter `herdteam run` with no prompt and switch to the lead tab. [GitHub issue lookup](#optional-tools) reads the title and body and skips comments. For GitLab, Jira and other hosts, give the lead a text brief.
 
 ### Example brief for a Django and React project
 
