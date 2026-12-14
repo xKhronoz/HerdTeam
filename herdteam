@@ -64,13 +64,53 @@ def save(path, data):
     tmp.replace(path)
 
 
+def core_cli():
+    return "hc" if shutil.which("hc") else "herdr-core"
+
+
+def core(*args, timeout=10):
+    return json.loads(command(core_cli(), "--json", *args, timeout=timeout))
+
+
+def gui_tabs():
+    """Only local tabs are eligible for this machine's worktrees."""
+    layout = json.loads(command("herdr-app", "ls", timeout=10))
+    for space in layout["spaces"]:
+        if not space.get("machine"):
+            for tab in space["tabs"]:
+                for pane in tab["terminals"]:
+                    yield space["id"], tab["id"], tab["name"], pane["terminal"]
+
+
+def gui_terminal(address, space, tab, tree=None):
+    require(isinstance(address, str) and re.fullmatch(r"t[1-9][0-9a-z]*", address),
+            "Expected a local Herdr Core terminal")
+    record = core("get", address)
+    labels = record.get("labels", {})
+    require(record.get("address") == address and record.get("state") == "live"
+            and labels.get("herdr.space") == space and labels.get("herdr.tab") == tab
+            and (tree is None or record.get("cwd") == str(tree)),
+            f"Herdr Core terminal {address} no longer matches the expected space, tab or worktree.")
+    return record
+
+
 def inside():
-    require(os.getenv("HERDR_ENV") == "1" and os.getenv("HERDR_WORKSPACE_ID"),
-            "Open herdr, then run this in a shell tab inside the desired Git repository.")
+    # An explicitly nested TUI can inherit its outer terminal's HC_TERMINAL_ID.
+    if os.getenv("HERDR_ENV") == "1" and os.getenv("HERDR_WORKSPACE_ID"):
+        require(shutil.which("herdr"), "Missing herdr for Herdr TUI")
+        return "tui", os.environ["HERDR_WORKSPACE_ID"]
+    address = os.getenv("HC_TERMINAL_ID")
+    require(address, "Run this in a local Herdr desktop terminal or a Herdr TUI shell tab.")
+    require(shutil.which("herdr-app") and shutil.which(core_cli()),
+            "Herdr desktop requires herdr-app and hc (or herdr-core) on PATH.")
+    matches = [(s, t) for s, t, _, a in gui_tabs() if a == address]
+    require(len(matches) == 1, "Open the Herdr app and run this from a terminal in a local space.")
+    space, tab = matches[0]
+    gui_terminal(address, space, tab)
+    return "gui", space
 
 
 def herdr(*args, timeout=100):
-    inside()
     return json.loads(command("herdr", *args, timeout=timeout))["result"]
 
 
@@ -106,15 +146,18 @@ def route(config, ids, lead=None):
     return roles
 
 
+def cli_options(cli):
+    # agy prints help to stderr, while Codex uses stdout.
+    help_result = subprocess.run([cli, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, timeout=15)
+    return set(re.findall(r"--[a-z][a-z0-9-]*", help_result.stdout)) if help_result.returncode == 0 else set()
+
+
 def check_auto_support():
     """Check the installed CLIs before creating any repositories or worktrees."""
     for cli, options in (("codex", ("--approve-for-me", "--config")),
                          ("agy", ("--mode", "--settings", "--sandbox"))):
-        # agy prints help to stderr, while Codex uses stdout.
-        help_result = subprocess.run([cli, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, text=True, timeout=15)
-        available = set(re.findall(r"--[a-z][a-z0-9-]*", help_result.stdout))
-        require(help_result.returncode == 0 and available.issuperset(options),
+        require(cli_options(cli).issuperset(options),
                 f"Cannot confirm automatic mode support in {cli}. Update {cli}, use 'demo --no-auto' "
                 "or omit '--auto' from 'run'.")
 
@@ -178,17 +221,24 @@ def show_roles(roles):
 
 
 def doctor(lead=None):
-    optional = {"gh": "GitHub", "glab": "GitLab"}
-    for binary in ("herdr", "codex", "agy", "git", *optional):
+    optional = {"herdr-app": "desktop", core_cli(): "desktop", "herdr": "TUI",
+                "gh": "GitHub", "glab": "GitLab"}
+    for binary in ("codex", "agy", "git", *optional):
         if shutil.which(binary):
-            print(f"{binary:8} {command(binary, '--version').splitlines()[0]}")
+            version = command(binary, "--version").splitlines()
+            print(f"{binary:10} {version[0] if version else 'installed'}")
         else:
-            print(binary, "missing" + (f" (optional for {optional[binary]})" if binary in optional else ""))
-    if shutil.which("herdr"):
-        for line in command("herdr", "integration", "status").splitlines():
-            if line.startswith(("codex:", "antigravity-cli:")):
-                print(line.split(" (/")[0])
-    print("Herdr shell:", os.getenv("HERDR_ENV") == "1")
+            print(binary, "missing" + (f" ({optional[binary]} only)" if binary in optional else ""))
+    try:
+        runtime, workspace = inside()
+    except (Stop, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+        print("Herdr runtime unavailable:", error)
+    else:
+        print(f"Herdr runtime: {runtime.upper()} · {workspace}")
+        if runtime == "tui":
+            for line in command("herdr", "integration", "status").splitlines():
+                if line.startswith(("codex:", "antigravity-cli:")):
+                    print(line.split(" (/")[0])
     show_roles(route(read(CONFIG), model_catalog(), lead))
 
 
@@ -364,6 +414,9 @@ class Team:
         self.root = Path(folder)
         self.state = self.root / "run.json"
         self.s = read(self.state)
+        # Older runs always belong to a TUI workspace.
+        self.runtime = self.s.get("runtime", "tui")
+        require(self.runtime in {"tui", "gui"}, "Unknown Herdr runtime")
         self.repo = Path(self.s["repo"])
         self.tree = self.root / "candidate"
         self.roles = self.s["roles"]
@@ -401,7 +454,9 @@ class Team:
         if key in jobs:
             require(jobs[key]["sha"] == sha, f"Changed input for {key}")
             job = jobs[key]
-            if job["phase"] in {"starting", "continuing"}:
+            if self.runtime == "gui" and job["phase"] in {"prepared", "continuing"}:
+                self.submit(job)
+            elif job["phase"] in {"starting", "continuing"}:
                 self.ready(job)
                 self.submit(job)
             return
@@ -428,9 +483,15 @@ class Team:
         name = f"ht-{self.s['id']}-{stem}"
         job = dict(role=role, name=name, tree=str(tree), sha=sha, start=start, result=str(result),
                    phase="prepared", brief=str(brief_path))
+        if self.runtime == "gui" and role == "lead" and self.s.get("lead_pane"):
+            address = self.s["lead_pane"]
+            job.update(pane=address, tab=self.s["lead_tab"], name=self.s["gui_tabs"][address])
         jobs[key] = job
         self.checkpoint()
-        print(f"  {name}   {spec['kind']}   {spec['selected'] or 'CLI default'}", flush=True)
+        print(f"  {job['name']}   {spec['kind']}   {spec['selected'] or 'CLI default'}", flush=True)
+        if self.runtime == "gui":
+            self.submit(job)
+            return
         if role == "lead" and self.s.get("lead_pane"):
             job["pane"] = self.s["lead_pane"]
             self.ready(job)
@@ -453,19 +514,88 @@ class Team:
         self.submit(job)
 
     def submit(self, job):
-        if job["role"] == "lead":
-            self.s["lead_pane"] = job["pane"]
-        job["phase"] = "submitting"
-        self.checkpoint()
-        herdr("agent", "prompt", job["name"], self.prompt(job))
+        if self.runtime == "gui":
+            self.submit_gui(job)
+        else:
+            if job["role"] == "lead":
+                self.s["lead_pane"] = job["pane"]
+            job["phase"] = "submitting"
+            self.checkpoint()
+            herdr("agent", "prompt", job["name"], self.prompt(job))
         job["phase"] = "sent"
         self.checkpoint()
+
+    def submit_gui(self, job):
+        """Give a new agent its first task at launch. Guard every follow-up send."""
+        if "pane" in job and self.gui_ready(job):
+            job["phase"] = "submitting"
+            self.checkpoint()
+            sent = core("send", "--if", "idle", job["pane"], self.prompt(job), timeout=100)
+            require(sent.get("started") is not False,
+                    f"Check delivery in {job['name']} before resuming. The task was not resent.")
+            return
+
+        spec = self.roles[job["role"]]
+        tree = Path(job["tree"])
+        box = Path(job["brief"]).parent
+        self.checkout(tree.name, job["start"])
+        clean(tree, job.get("commit", job["start"]))
+        if "pane" in job:
+            # No guardable idle status. Start a fresh session in the same worktree
+            # with its complete continuation brief instead of typing into a shell.
+            job["name"] = f"ht-{self.s['id']}-{tree.name}-{len(self.s['gui_tabs']) + 1}"
+            job.pop("pane")
+            job.pop("tab")
+            print(f"  Continuing in {job['name']}", flush=True)
+        argv = [spec["kind"]]
+        if spec["kind"] == "codex":
+            argv.append("--no-daemon")
+        argv += flags(spec, box, tree=tree, auto=self.s.get("auto") is True,
+                      demo=self.s.get("demo") is True)
+        if spec["kind"] == "agy":
+            argv.append("--prompt-interactive")
+        # tab.new passes task as one final argv element. Never include issue content.
+        params = dict(space=self.s["workspace"], name=job["name"], folder=str(tree),
+                      focus=False, argv=argv, task=self.prompt(job))
+        job["phase"] = "submitting"
+        self.checkpoint()
+        created = json.loads(command("herdr-app", "do", "tab.new", json.dumps(params), timeout=55))
+        require(created.get("space") == self.s["workspace"] and nonempty(created.get("tab"))
+                and nonempty(created.get("terminal")), f"Check the new Herdr tab for {job['name']}.")
+        self.remember_gui_tab(job, created["tab"], created["terminal"])
+
+    def remember_gui_tab(self, job, tab, address):
+        gui_terminal(address, self.s["workspace"], tab, job["tree"])
+        job.update(tab=tab, pane=address)
+        self.s.setdefault("gui_tabs", {})[address] = job["name"]
+        if job["role"] == "lead":
+            self.s.update(lead_pane=address, lead_tab=tab)
+
+    def gui_ready(self, job):
+        address = job["pane"]
+        record = gui_terminal(address, self.s["workspace"], job["tab"], job["tree"])
+        state = (record.get("status") or {}).get("state")
+        if state == "working":
+            result = core("wait", address, "--timeout", "120", timeout=130)
+            require(result.get("terminal") == address and result.get("reason") == "status"
+                    and result.get("ended") is True and result.get("status") in {"idle", "done", None},
+                    f"Check {job['name']} before resuming.")
+            record = gui_terminal(address, self.s["workspace"], job["tab"], job["tree"])
+            state = (record.get("status") or {}).get("state")
+        require(state in {None, "idle", "done"} and
+                not any(r.get("state") == "blocked" for r in record.get("records", {}).values()),
+                f"Check {job['name']} for a blocked or unfinished turn before resuming.")
+        # A recovered terminal may have the same id but contain a plain shell.
+        return state == "idle" and str(Path(job["brief"]).parent) in record.get("argv", [])
 
     @staticmethod
     def prompt(job):
         return f"Read the local task brief at {json.dumps(job['brief'])}. Follow its rules, complete your role and write the requested JSON handoff last."
 
     def ready(self, job):
+        if self.runtime == "gui":
+            self.gui_ready(job)
+            return
         herdr("agent", "wait", job["name"], "--until", "idle", "--until", "done",
               "--timeout", "120000", timeout=130)
 
@@ -480,6 +610,14 @@ class Team:
         if "reply" in job:
             return job["reply"]
         path = Path(job["result"])
+        if self.runtime == "gui" and "pane" not in job:
+            # The app may have started the agent even if we lost the tab.new reply.
+            matches = [(t, a) for s, t, n, a in gui_tabs()
+                       if s == self.s["workspace"] and n == job["name"]]
+            require(len(matches) == 1, f"Could not identify {job['name']}. Inspect the original Herdr space.")
+            self.remember_gui_tab(job, *matches[0])
+            job["phase"] = "sent"
+            self.checkpoint()
         if job["phase"] != "sent" and not path.exists():
             raise Stop(f"Unconfirmed delivery to {job['name']}. Inspect that tab. If absent there, paste this once:\n{self.prompt(job)}")
         limit = time.monotonic() + 60 * self.s["minutes"]
@@ -593,9 +731,9 @@ class Team:
         self.checkpoint()
 
     def execute(self):
-        inside()
         s = self.s
-        require(s["workspace"] == os.getenv("HERDR_WORKSPACE_ID"), "Resume in the original Herdr workspace.")
+        require(inside() == (self.runtime, s["workspace"]),
+                f"Resume in the original Herdr {self.runtime.upper()} session ({s['workspace']}).")
         require(git(self.tree, "branch", "--show-current") == s["branch"], "Unexpected integration branch")
         print(f"Run {s['id']}  ·  {s['branch']}  ·  {self.root}", flush=True)
         head = s["base"]
@@ -787,11 +925,14 @@ def make_demo():
 
 
 def launch(args):
-    inside()
-    for name in ["herdr", "codex", "agy", "git"]:
+    runtime, workspace = inside()
+    for name in ["codex", "agy", "git"]:
         require(shutil.which(name), f"Missing {name}")
     demo = args.cmd == "demo"
     auto = getattr(args, "auto", demo)
+    if runtime == "gui":
+        for cli, option in (("codex", "--no-daemon"), ("agy", "--prompt-interactive")):
+            require(option in cli_options(cli), f"Herdr desktop requires {cli} {option}. Update {cli}.")
     if auto:
         check_auto_support()
     if demo:
@@ -812,7 +953,7 @@ def launch(args):
     folder = STATE / run_id
     branch = "feat/herdr-" + run_id
     folder.mkdir(parents=True)
-    save(folder / "run.json", dict(id=run_id, repo=str(repo), workspace=os.environ["HERDR_WORKSPACE_ID"],
+    save(folder / "run.json", dict(id=run_id, repo=str(repo), runtime=runtime, workspace=workspace,
          base=base, request=task, issue=args.issue, branch=branch, roles=roles, jobs={}, manual=args.approve,
          auto=auto, demo=demo,
          approved=[], minutes=args.minutes, parallel=args.parallel, repairs=args.repairs, security=args.security))
@@ -828,6 +969,7 @@ def existing(run_id):
 def status(team):
     s = team.s
     print(f"{s['id']}  {s['repo']}  {s['branch']}\n{team.root}")
+    print(f"Herdr runtime: {team.runtime.upper()} · {s['workspace']}")
     show_approvals(s)
     for key, job in s["jobs"].items():
         phase = job["phase"]
@@ -890,6 +1032,21 @@ def check_agent_tabs(team):
     names = {j["name"] for j in team.s["jobs"].values()}
     if not names:
         return
+    if team.runtime == "gui":
+        # Core terminals survive closing the window. Launch directories include
+        # any tab for which the creation reply never arrived.
+        tabs = team.s.get("gui_tabs", {})
+        trees = {j["tree"]: j["name"] for j in team.s["jobs"].values()}
+        trees[str(team.tree)] = "candidate"
+        active = set()
+        for term in core("ls")["terminals"]:
+            address = term["address"]
+            if "/" not in address and term["state"] == "live":
+                name = tabs.get(address) or trees.get(term["cwd"])
+                if name:
+                    active.add(f"{name} ({address})")
+        require(not active, "Close these Herdr desktop tabs before cleanup: " + ", ".join(sorted(active)))
+        return
     try:
         listing = command("herdr", "agent", "list", timeout=5)
     except (Stop, OSError, subprocess.TimeoutExpired):
@@ -907,7 +1064,7 @@ def cleanup(team, dry_run=False):
         print("This run is unfinished. Cleanup ends the run and prevents resume.")
     print("Worktrees to remove:", *plan, sep="\n")
     print(f"Keep branch {s['branch']} and run records in {team.root}")
-    if unfinished:
+    if unfinished or team.runtime == "gui":
         check_agent_tabs(team)
     if dry_run:
         print("Preview only. No worktrees removed.")
@@ -916,6 +1073,8 @@ def cleanup(team, dry_run=False):
     require(input(f"Close the run's agent tabs, then type '{confirmation}' to continue: ").strip()
             == confirmation, "Cancelled. No worktrees removed.")
     require(cleanup_plan(team) == plan, "Checkouts changed during confirmation. Run cleanup again.")
+    if team.runtime == "gui":
+        check_agent_tabs(team)
     s["cleanup_started"] = True
     team.checkpoint()
     for tree in plan:
@@ -950,7 +1109,7 @@ def show_approvals(state):
 
 def main():
     os.umask(0o077)
-    cli = argparse.ArgumentParser(description="Orchestrate Codex and Antigravity in the current Herdr workspace.")
+    cli = argparse.ArgumentParser(description="Orchestrate Codex and Antigravity in a Herdr desktop space or TUI workspace.")
     cmds = cli.add_subparsers(dest="cmd", required=True)
     upgrade = cmds.add_parser("upgrade", help="Update from the original HerdTeam checkout")
     upgrade.add_argument("--local", action="store_true", help="Use the checkout without fetching")
