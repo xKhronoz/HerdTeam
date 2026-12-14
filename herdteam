@@ -106,15 +106,40 @@ def route(config, ids, lead=None):
     return roles
 
 
-def flags(role, box):
+def check_auto_support():
+    """Check the installed CLIs before creating any repositories or worktrees."""
+    for cli, options in (("codex", ("--approve-for-me", "--config")),
+                         ("agy", ("--mode", "--settings", "--sandbox"))):
+        # agy prints help to stderr, while Codex uses stdout.
+        help_result = subprocess.run([cli, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, timeout=15)
+        available = set(re.findall(r"--[a-z][a-z0-9-]*", help_result.stdout))
+        require(help_result.returncode == 0 and available.issuperset(options),
+                f"Cannot confirm automatic mode support in {cli}. Update {cli}, use 'demo --no-auto' "
+                "or omit '--auto' from 'run'.")
+
+
+def flags(role, box, *, tree=None, auto=False, demo=False):
     model = role["selected"]
     args = ["--model", model] if model else []
+    if auto:
+        require(tree is not None and tree.is_absolute(), "Automatic mode requires an agent worktree")
     if role["kind"] == "codex":
-        args += ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]
+        if auto:
+            # This flag selects workspace-write itself and conflicts with explicit approval flags.
+            args += ["--approve-for-me"]
+            if demo:
+                # Use one TOML table so dots and quotes in the path stay in the key.
+                key = json.dumps(str(tree), ensure_ascii=False)
+                args += ["-c", 'projects={' + key + '={trust_level="trusted"}}']
+        else:
+            args += ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]
         if role.get("effort") and model:
             args += ["-c", 'model_reasoning_effort="' + role["effort"] + '"']
     else:
         args += ["--sandbox"]
+        if auto:
+            args += ["--mode", "auto", "--settings", json.dumps({"trustedWorkspaces": [str(tree)]})]
     return args + ["--add-dir", str(box)]
 
 
@@ -357,6 +382,17 @@ class Team:
         require(path.is_dir() and not path.is_symlink()
                 and Path(git(path, "rev-parse", "--show-toplevel")).resolve() == path,
                 f"Invalid worktree {path}")
+        if self.s.get("auto") is True:
+            common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+            require(path.parent == self.root and self.root == STATE / self.s["id"]
+                    and (path / ".git").is_file() and not (path / ".git").is_symlink()
+                    and git(path, *common) == git(self.repo, *common)
+                    and not git(path, "branch", "--show-current"),
+                    f"Automatic mode requires a detached worktree of this repository: {path}")
+            if self.s.get("demo") is True:
+                require(self.repo.resolve() == self.repo and self.repo.parent == STATE / "demos"
+                        and re.fullmatch(r"[a-f0-9]{8}", self.repo.name),
+                        "Unexpected demo repository")
         return path
 
     def dispatch(self, key, role, sha, context):
@@ -376,6 +412,7 @@ class Team:
         clean(tree, start)
         box = self.root / "mail" / stem
         box.mkdir(parents=True, exist_ok=True)
+        require(box.resolve() == box, "Unexpected mailbox path")
         result = box / f"{key}.result.json"
         require(not result.exists(), f"Stale response at {result}")
         brief_path = box / f"{key}.brief.json"
@@ -404,8 +441,10 @@ class Team:
             job["phase"] = "starting"
             self.checkpoint()
             try:
+                arguments = flags(spec, box, tree=tree, auto=self.s.get("auto") is True,
+                                  demo=self.s.get("demo") is True)
                 herdr("agent", "start", name, "--kind", spec["kind"], "--pane", job["pane"],
-                      "--timeout", "90000", "--", *flags(spec, box))
+                      "--timeout", "90000", "--", *arguments)
             except Stop as e:
                 if "agent_not_ready" not in str(e):
                     raise
@@ -751,7 +790,11 @@ def launch(args):
     inside()
     for name in ["herdr", "codex", "agy", "git"]:
         require(shutil.which(name), f"Missing {name}")
-    if args.cmd == "demo":
+    demo = args.cmd == "demo"
+    auto = getattr(args, "auto", demo)
+    if auto:
+        check_auto_support()
+    if demo:
         args.prompt = make_demo()
     repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
     require(not STATE.is_relative_to(repo), "Set HERDTEAM_HOME outside your repository")
@@ -771,6 +814,7 @@ def launch(args):
     folder.mkdir(parents=True)
     save(folder / "run.json", dict(id=run_id, repo=str(repo), workspace=os.environ["HERDR_WORKSPACE_ID"],
          base=base, request=task, issue=args.issue, branch=branch, roles=roles, jobs={}, manual=args.approve,
+         auto=auto, demo=demo,
          approved=[], minutes=args.minutes, parallel=args.parallel, repairs=args.repairs, security=args.security))
     git(repo, "worktree", "add", "-b", branch, folder / "candidate", base)
     return Team(folder)
@@ -784,6 +828,7 @@ def existing(run_id):
 def status(team):
     s = team.s
     print(f"{s['id']}  {s['repo']}  {s['branch']}\n{team.root}")
+    show_approvals(s)
     for key, job in s["jobs"].items():
         phase = job["phase"]
         if phase == "sent" and Path(job["result"]).exists():
@@ -897,6 +942,12 @@ def manage_installation(args):
     os.execv("/bin/sh", argv)
 
 
+def show_approvals(state):
+    provider = "automatic review" if state.get("auto") is True else "standard"
+    stages = "ask before each stage" if state["manual"] else "continue between stages"
+    print(f"Agent approvals: {provider} · Supervisor: {stages}", flush=True)
+
+
 def main():
     os.umask(0o077)
     cli = argparse.ArgumentParser(description="Orchestrate Codex and Antigravity in the current Herdr workspace.")
@@ -905,15 +956,20 @@ def main():
     upgrade.add_argument("--local", action="store_true", help="Use the checkout without fetching")
     cmds.add_parser("uninstall", help="Remove the launcher and back up the installation")
     diag = cmds.add_parser("doctor", help="Inspect CLI versions, integrations, model choices and available skills")
-    demo = cmds.add_parser("demo", help="Run a small live task in a fresh local repository using both providers")
+    demo = cmds.add_parser("demo", allow_abbrev=False,
+                           help="Run a live example with automatic review in a fresh repository")
+    demo.add_argument("--no-auto", dest="auto", action="store_false",
+                      help="Use the usual provider trust and approval prompts")
     demo.add_argument("--approve", action="store_true", help="Pause before each stage")
     demo.set_defaults(issue=None, parallel=2, repairs=1, security=False, minutes=45)
-    run = cmds.add_parser("run", help="Start a new local feature from the current Git HEAD")
+    run = cmds.add_parser("run", allow_abbrev=False, help="Start a new local feature from the current Git HEAD")
     for action in (diag, demo, run):
         action.add_argument("--lead", choices=("codex", "agy"), help="Select a coordinator for this run")
     run.add_argument("prompt", nargs="?", help="Free text. Omit to discuss the task in the lead tab.")
     run.add_argument("--issue", type=int, help="GitHub issue number or GitLab project issue IID on origin")
     run.add_argument("--gitlab-host", metavar="HOST", help="Trust this matching self-managed GitLab origin")
+    run.add_argument("--auto", action="store_true",
+                     help="Use sandboxed automatic review and trust generated Antigravity worktrees for this run")
     run.add_argument("--approve", action="store_true", help="Pause for human approval before each stage")
     run.add_argument("--security", action="store_true", help="Require a defensive security review")
     run.add_argument("--parallel", type=int, choices=range(1, 6), default=3, help="Maximum simultaneous assignments")
@@ -960,6 +1016,7 @@ def main():
             status(team)
         else:
             try:
+                show_approvals(team.s)
                 team.execute()
             except (Exception, KeyboardInterrupt):
                 print(f"Paused. Agents may still be running. Inspect their tabs, then use herdteam resume {team.s['id']}.", file=sys.stderr)

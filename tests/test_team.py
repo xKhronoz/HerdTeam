@@ -148,6 +148,100 @@ class WorkflowTests(unittest.TestCase):
         self.args = argparse.Namespace(cmd="run", lead=None, prompt="example", issue=None, approve=False, minutes=1,
                                        parallel=3, repairs=1, security=False)
 
+    def launch_cli(self, *args):
+        with patch.object(ht.sys, "argv", ["herdteam", *args]), patch.object(ht, "check_auto_support") as check, \
+                patch.object(ht.Team, "execute", autospec=True) as execute:
+            ht.main()
+            team = execute.call_args.args[0]
+            self.assertEqual(check.call_count, int(team.s["auto"]))
+            return team
+
+    def check_starts(self, auto, demo):
+        starts = [c for c in self.agents.calls if c[:2] == ("agent", "start")]
+        self.assertEqual({c[4] for c in starts}, {"codex", "agy"})
+        for call in starts:
+            index = int(call[call.index("--pane") + 1].split(":p")[1]) - 1
+            tree = self.agents.panes[index]
+            flags = list(call[call.index("--") + 1:])
+            box = tree.parent / "mail" / tree.name
+            self.assertEqual(flags[-2:], ["--add-dir", str(box)])
+            self.assertEqual(flags.count("--add-dir"), 1)
+            self.assertFalse(any(x.startswith("--dangerously") for x in flags))
+            if call[4] == "codex":
+                self.assertEqual("--approve-for-me" in flags, auto)
+                self.assertEqual("--ask-for-approval" in flags, not auto)
+                self.assertEqual("--sandbox" in flags, not auto)
+                if not auto:
+                    self.assertEqual(flags[flags.index("--ask-for-approval") + 1], "on-request")
+                    self.assertEqual(flags[flags.index("--sandbox") + 1], "workspace-write")
+                trust = [v for v in flags if v.startswith("projects=")]
+                expected = 'projects={' + json.dumps(str(tree), ensure_ascii=False) + '={trust_level="trusted"}}'
+                self.assertEqual(trust, [expected] if auto and demo else [])
+                self.assertNotIn("--trust", flags)
+                self.assertNotIn("--settings", flags)
+            else:
+                self.assertIn("--sandbox", flags)
+                self.assertEqual("--settings" in flags, auto)
+                self.assertEqual("--mode" in flags, auto)
+                if auto:
+                    self.assertEqual(flags[flags.index("--mode") + 1], "auto")
+                    settings = json.loads(flags[flags.index("--settings") + 1])
+                    self.assertEqual(settings, {"trustedWorkspaces": [str(tree)]})
+
+    def test_demo_uses_auto_for_both_providers_and_repairs(self):
+        team = self.launch_cli("demo")
+        self.assertTrue(team.s["auto"] and team.s["demo"])
+        self.assertFalse(team.s["manual"])
+        self.agents.qa = "fail-once"
+        with patch("builtins.input", side_effect=AssertionError("unexpected stage prompt")):
+            team.execute()
+        self.assertIn("r1-qa", team.s["jobs"])
+        self.check_starts(auto=True, demo=True)
+
+    def test_demo_no_auto_preserves_provider_defaults(self):
+        team = self.launch_cli("demo", "--no-auto", "--lead", "agy")
+        self.assertFalse(team.s["auto"])
+        team.execute()
+        self.check_starts(auto=False, demo=True)
+
+    def test_project_auto_with_stage_approval_survives_resume(self):
+        team = self.launch_cli("run", "--auto", "--approve", "--lead", "agy", "example")
+        self.assertTrue(team.s["auto"] and team.s["manual"])
+        self.assertFalse(team.s["demo"])
+        with patch("builtins.input", return_value="n"), self.assertRaisesRegex(ht.Stop, "Paused"):
+            team.execute()
+        self.assertEqual(list(team.s["jobs"]), ["r0-lead"])
+        with patch.object(ht.sys, "argv", ["herdteam", "resume", team.s["id"]]), \
+                patch("builtins.input", return_value="y") as approve:
+            ht.main()
+        self.assertGreater(approve.call_count, 1)
+        self.check_starts(auto=True, demo=False)
+
+    def test_regular_and_legacy_runs_keep_standard_approvals(self):
+        team = self.launch_cli("run", "example")
+        self.assertFalse(team.s["auto"] or team.s["manual"])
+        del team.s["auto"], team.s["demo"]
+        team.checkpoint()
+        ht.Team(team.root).execute()
+        self.check_starts(auto=False, demo=False)
+
+    def test_auto_rejects_unrelated_checkout_before_agent_start(self):
+        team = self.launch_cli("run", "--auto", "example")
+        unrelated = team.root / "lead"
+        ht.git(self.repo, "clone", "--quiet", "--local", str(self.repo), str(unrelated))
+        ht.git(unrelated, "checkout", "--detach")
+        with self.assertRaisesRegex(ht.Stop, "detached worktree of this repository"):
+            team.execute()
+        self.assertFalse(self.agents.calls)
+
+    def test_unsupported_auto_stops_before_creating_demo(self):
+        with patch.object(ht.sys, "argv", ["herdteam", "demo"]), \
+                patch.object(ht.subprocess, "run", return_value=argparse.Namespace(returncode=0, stdout="--sandbox")), \
+                self.assertRaisesRegex(ht.Stop, "Update codex"):
+            ht.main()
+        self.assertFalse(ht.STATE.exists())
+        self.assertFalse(self.agents.calls)
+
     def test_complete(self):
         team = ht.launch(self.args)
         team.execute()
@@ -575,6 +669,22 @@ echo '{"web_url":"https://gitlab.com/group/sub/repo/-/issues/42","iid":42,"title
 
 
 class Validation(unittest.TestCase):
+    def test_model_flag_does_not_count_as_mode_support(self):
+        help_results = [argparse.Namespace(returncode=0, stdout=flags) for flags in
+                        ("--approve-for-me --config", "--model --settings --sandbox")]
+        with patch.object(ht.subprocess, "run", side_effect=help_results), self.assertRaisesRegex(ht.Stop, "Update agy"):
+            ht.check_auto_support()
+
+    def test_auto_keeps_model_effort_and_escapes_worktree_path(self):
+        role = ht.route(ht.read(ht.CONFIG), {"gpt-6.3-astra"})["lead"]
+        tree = Path('/tmp/James "quoted".项目/lead')
+        args = ht.flags(role, Path("/tmp/mail"), tree=tree, auto=True, demo=True)
+        self.assertEqual(args[:2], ["--model", "gpt-6.3-astra"])
+        self.assertIn('model_reasoning_effort="high"', args)
+        self.assertIn('projects={' + json.dumps(str(tree), ensure_ascii=False) + '={trust_level="trusted"}}', args)
+        with self.assertRaisesRegex(ht.Stop, "requires an agent worktree"):
+            ht.flags(role, Path("/tmp/mail"), auto=True)
+
     def test_conventional_messages(self):
         good = dict(subject="feat(api)!: require explicit pagination",
                     body="Bound memory for large requests.\n\nBREAKING CHANGE: Send a page size.")
