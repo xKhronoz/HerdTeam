@@ -1,8 +1,8 @@
 # HerdTeam guide
 
-Give one lead a task in a Git repository. The lead chooses who works on it, agrees on interfaces and assigns files. A local Python program opens the corresponding Codex and Antigravity tabs in Herdr, integrates the changes, sends the resulting commit to QA and review, and prepares a pull request draft.
+Give one lead a task in a Git repository. The lead chooses who works on it, agrees on interfaces and assigns files. A local Python program opens the corresponding Codex and Antigravity tabs in Herdr, integrates the changes and sends the resulting commit to QA and review.
 
-The target is a **local feature branch with an evidence-backed PR description**. You decide whether to publish. The program has no push, merge, deployment or issue-comment command.
+The result is a **local feature branch and a draft pull request (GitHub) or merge request (GitLab)** with verification evidence. You decide whether to publish. The program has no push, merge, deployment or issue-comment command.
 
 ## Requirements and setup
 
@@ -58,11 +58,12 @@ git var GIT_AUTHOR_IDENT
 git var GIT_COMMITTER_IDENT
 ```
 
-The repository needs at least one commit and a valid Git identity. If the identity checks fail, set `git config user.name "Your Name"` and `git config user.email "you@example.com"` in that repository with your own details. A text brief works without a GitHub remote.
+The repository needs at least one commit and a valid Git identity. If the identity checks fail, set `git config user.name "Your Name"` and `git config user.email "you@example.com"` in that repository with your own details. A text brief works without a remote.
 
 ### Optional tools
 
-- **GitHub issues.** `--issue` uses the repository's GitHub.com `origin`. For private issues, install [GitHub CLI](https://cli.github.com/) with `brew install gh`, run [`gh auth login`](https://cli.github.com/manual/gh_auth_login) and verify with `gh auth status`. Use an account with access to the repository. If `gh` is on `PATH`, HerdTeam uses it for all issue lookups. Without it, only public issues are available.
+- **Issue lookup.** Install [GitHub CLI](https://cli.github.com/) with `brew install gh` or [GitLab CLI](https://docs.gitlab.com/cli/) with `brew install glab` for authenticated access. See [GitHub and GitLab issues](#github-and-gitlab-issues) for sign-in and self-managed hosts.
+- **Provider plugins.** Use a connected tool such as Atlassian for additional context when the chosen CLI exposes it. See [provider plugins and MCP](#provider-plugins-and-mcp).
 - **Skills and project checks.** The bundled patch validation and supply chain helpers require Python 3.11+. Install the project's runtimes, dependencies and test tools as needed. Browser checks and container tasks also need their respective tools. See the [skill directory](../skills/README.md#using-the-bundle).
 
 ## First run on macOS
@@ -137,7 +138,55 @@ herdteam run --lead agy "Make the settings page usable on a phone."
 herdteam run --approve --security "Add read-only project members."
 ```
 
-Each line starts a separate run. To talk first, enter `herdteam run` with no prompt and switch to the lead tab. [GitHub issue lookup](#optional-tools) reads the title and body and skips comments. For GitLab, Jira and other hosts, give the lead a text brief.
+Each line starts a separate run. To talk first, enter `herdteam run` with no prompt and switch to the lead tab.
+
+### GitHub and GitLab issues
+
+Use `herdteam run --issue 42` for either service. The supervisor reads the fetch URL of `origin` and uses the project in that URL, including any GitLab subgroups. In a fork, check that the issue belongs to the fork. For GitLab, use the [project issue number (IID)](https://docs.gitlab.com/api/issues/#retrieve-a-project-issue) displayed as `#42`. Only the title, description and source URL go into the task. Comments are excluded. Review sensitive issues before sharing their contents with both providers.
+
+| Host | Sign in | Check access |
+| --- | --- | --- |
+| GitHub.com | [`gh auth login`](https://cli.github.com/manual/gh_auth_login) | `gh auth status` |
+| GitLab.com | [`glab auth login --hostname gitlab.com`](https://docs.gitlab.com/cli/auth/login/) | `glab auth status --hostname gitlab.com` |
+| Self-managed GitLab | `glab auth login --hostname gitlab.example.com` | `glab auth status --hostname gitlab.example.com` |
+
+HerdTeam uses the matching CLI when installed. If a lookup fails, check your sign-in and project permissions. Without that CLI, public GitHub.com and GitLab.com issues use the public API. Private or confidential issues need an authenticated CLI. All self-managed GitLab issue lookups use [`glab api`](https://docs.gitlab.com/cli/api/).
+
+For **self-managed GitLab**, replace the example hostname with the trusted host in your HTTPS or SSH remote. Use the same host for Git and the GitLab web interface. For example, `git@gitlab.example.com:group/subgroup/project.git` works with either of these approaches.
+
+```sh
+# One run
+herdteam run --gitlab-host gitlab.example.com --issue 42
+
+# Reuse the same host across projects in this shell
+export HERDTEAM_GITLAB_HOST=gitlab.example.com
+herdteam run --issue 42 "Preserve the public API."
+```
+
+An explicit `--gitlab-host` must match `origin`. The environment variable applies only to matching repositories. Repositories on other hosts still accept text prompts. A prompt alone skips issue lookup.
+
+The supervisor selects the draft format at launch, including for text prompts. GitLab projects get `mr.md`. GitHub, unrecognized remotes and projects without an origin get `pr.md`. Both formats include verification evidence and a separate `title.txt`. Running with `--issue 42` adds `Closes #42` to the description. Check the target project and [GitLab closing rules](https://docs.gitlab.com/user/project/issues/managing_issues/) before publishing. The supervisor leaves the remote unchanged.
+
+### Provider plugins and MCP
+
+Herdr starts the local `codex` and `agy` programs. Each agent sees the plugins and Model Context Protocol (MCP) tools available to its CLI session, subject to sign-in, project trust and workspace policies. HerdTeam does not copy plugins or credentials between providers. An integration visible in a desktop chat may be unavailable to a new terminal session.
+
+| Provider | List plugins | List configured MCP servers |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/plugins/) | `codex plugin list --json` | `codex mcp list` |
+| [Antigravity](https://antigravity.google/docs/plugins/) | `agy plugin list` | `agy mcp list` |
+
+Run the checks in a Herdr shell. A listing confirms configuration only. After enabling a plugin, start a fresh session and ask the agent which read tools it can use for the named service. Check that the connected account can access the specific resource.
+
+For example, if Atlassian is available to Antigravity, choose it as lead. Replace the example key with a ticket you are allowed to share.
+
+```sh
+herdteam run --lead agy --approve "Have the lead read Jira DEV-42 via Atlassian and assign work from its acceptance criteria. Stop if the ticket is unavailable. Leave Jira unchanged."
+```
+
+Use `--lead codex` when the Codex CLI has the connection. You can combine a Jira brief with `--issue 42` to link a GitHub or GitLab issue in the local draft. A Jira key by itself is a text prompt. HerdTeam has no built-in Jira lookup.
+
+Use connected services for authorized, read-only context. Keep secrets out of prompts and reports. The plan and assignments can reach both providers. The team instructions prohibit external writes, including ticket updates, comments and publication. Review tool permissions separately because an agent instruction does not restrict the connected account's permissions.
 
 ### Example brief for a Django and React project
 
@@ -225,7 +274,7 @@ Finish any runs that used the older, single-commit report format before upgradin
 2. **Build.** Each writer gets a detached Git worktree at the batch's starting commit. The supervisor sends a short Herdr prompt referencing a private brief. A structured result file and a settled CLI are both required. Terminal idle status alone never counts as success.
 3. **Integrate.** The supervisor checks changed paths against declared ownership and the writer's report, stages the listed files, runs whitespace checks, commits each increment locally and cherry-picks the ordered commits onto `feat/herdr-<run-id>`. Conflicts halt integration. A later batch receives the updated commit.
 4. **Verify.** QA reports each required check, command or manual action, observed result and exit status. The reviewer receives the same commit and QA report. A failure goes to the original lead for a bounded correction and fresh verification. An unavailable check blocks progress.
-5. **Deliver.** The supervisor checks for a clean candidate, matching commit IDs and passing verdicts. It runs `git diff --check` and saves `pr.md` and `title.txt` outside the repository. Review the actual diff and evidence before publication. Test evidence is reported by the QA agent. The supervisor validates its structure and commit ID, without independently repeating every test. Remote CI remains a separate check.
+5. **Deliver.** The supervisor checks for a clean candidate, matching commit IDs and passing verdicts. It runs `git diff --check` and saves `title.txt` and the draft (`mr.md` or `pr.md`) outside the repository. Review the actual diff and evidence before publication. Test evidence is reported by the QA agent. The supervisor validates its structure and commit ID, without independently repeating every test. Remote CI remains a separate check.
 
 ## Inspect, resume and clean up
 
@@ -243,7 +292,7 @@ Reports, briefs, the candidate worktree and `run.json` live under `~/.local/stat
 - If startup timed out, inspect the tab and finish sign-in or trust review. If prompt delivery is uncertain, check its history before pasting the displayed prompt once. Never blindly submit a second copy.
 - If the candidate changed, a conflict occurred, an agent exited before reporting, or the original session was lost, inspect the saved worktrees and reports before recovering manually. Resume depends on live session identities for outstanding work. Abrupt interruption during a Git write can require manual reconciliation.
 - Stop the supervisor with Ctrl+C. This leaves its tabs, processes and edits in place. Close finished agent tabs yourself. Cleanup asks for the run ID, accepts completed runs only and refuses dirty or ignored files. It keeps the local feature branch and reports. Worktree dependencies, ignored build outputs and caches may need attention first.
-- To publish later, inspect `git status`, the exact branch, commit and intended remote in the candidate checkout. Check for an existing PR, then use your normal GitHub workflow with the generated title and body. If code changes, repeat verification. The launcher does not create GitHub Actions or require API keys of its own.
+- To publish later, inspect `git status`, the exact branch, commit and intended remote in the candidate checkout. Check for an existing pull request or merge request, then use your normal GitHub or GitLab workflow with the generated title and body. If code changes, repeat verification.
 
 ## Trust and verification
 

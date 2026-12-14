@@ -1,6 +1,6 @@
 # HerdTeam
 
-Give one lead a prompt or GitHub issue. HerdTeam coordinates OpenAI Codex and Google Antigravity in Herdr, runs independent assignments in separate Git worktrees, and produces a local feature branch and a pull request draft.
+Give one lead a prompt, a GitHub issue or a GitLab issue. HerdTeam coordinates OpenAI Codex and Google Antigravity in Herdr. Agents work in separate Git worktrees and deliver a local feature branch with a draft pull request (GitHub) or merge request (GitLab).
 
 [Full guide](docs/Herdr-Team-Guide.md) · [15 bundled skills](skills/README.md) · [Agent and model configuration](team.json)
 
@@ -16,11 +16,11 @@ Install these tools separately and make sure your shell can find them on `PATH`.
 | [OpenAI Codex CLI](https://developers.openai.com/codex/cli/) | Sign in with `codex login`. | `codex login status` |
 | [Google Antigravity CLI](https://antigravity.google/docs/install/?tab=cli) | Sign in with `agy login`. | `agy login --status` |
 
-**Optional tools.** [GitHub CLI](https://cli.github.com/) (`gh`) is required only for private GitHub issue lookup. If installed, HerdTeam uses it for public issues too. Some [skill helpers](skills/README.md#using-the-bundle) require Python 3.11+. The core installer and supervisor use only the Python standard library.
+**Optional tools.** Use [GitHub CLI](https://cli.github.com/) (`gh`) for private GitHub issues or [GitLab CLI](https://docs.gitlab.com/cli/) (`glab`) for private, confidential and self-managed GitLab issues. Text prompts work without either CLI. Some [skill helpers](skills/README.md#using-the-bundle) require Python 3.11+. The core installer and supervisor use only the Python standard library.
 
 ## Install on macOS
 
-With [Homebrew](https://brew.sh/), install any missing tools and sign in to both providers. Skip tools and logins you already have. See the [setup guide](docs/Herdr-Team-Guide.md#requirements-and-setup) for verification and GitHub access.
+With [Homebrew](https://brew.sh/), install any missing tools and sign in to both providers. Skip tools and logins you already have. See the [setup guide](docs/Herdr-Team-Guide.md#requirements-and-setup) for verification and issue access.
 
 ```sh
 brew install python3 git herdr
@@ -78,11 +78,33 @@ herdteam run --security --approve --parallel 2 "Add project-level roles"
 
 The supervisor stays in the original shell. Use the tab ending in `-lead` for design decisions. Running `herdteam run` without a prompt lets you discuss the request there first.
 
+### GitHub and GitLab
+
+`herdteam run --issue 42` reads issue #42 from the current project's `origin`. GitLab subgroups are supported. Use the issue number shown in that project.
+
+| Origin | Sign in for issue access | Local draft |
+| --- | --- | --- |
+| GitHub.com | `gh auth login` | `pr.md` |
+| GitLab.com | `glab auth login --hostname gitlab.com` | `mr.md` |
+| Self-managed GitLab | `glab auth login --hostname gitlab.example.com` | `mr.md` |
+
+For self-managed GitLab, replace the example hostname with the one in your remote.
+
+```sh
+herdteam run --gitlab-host gitlab.example.com --issue 42
+```
+
+The supervisor writes the draft and `title.txt` locally. You decide when to push and publish. See [issue access and setup](docs/Herdr-Team-Guide.md#github-and-gitlab-issues) for public lookups and persistent host configuration.
+
+### Connected plugins
+
+Each agent can use the tools available to its own signed-in CLI. For example, if Antigravity has Atlassian access, choose `--lead agy` and ask it to read a Jira ticket. The other agents can work from the acceptance criteria in the plan. See [provider plugins and MCP](docs/Herdr-Team-Guide.md#provider-plugins-and-mcp) for checks and an example.
+
 ## How it works
 
 ```mermaid
 flowchart TD
-    Task["Prompt or GitHub issue"] --> Lead["Lead plans assignments"]
+    Task["Prompt, GitHub or GitLab issue"] --> Lead["Lead plans assignments"]
     Lead --> Codex["Codex builds backend or platform changes"]
     Lead --> Agy["Antigravity builds UI, tests or docs"]
     Codex --> Git["Integrate local commits"]
@@ -92,7 +114,7 @@ flowchart TD
     QA -->|Defect| Repair["Bounded repair cycle"]
     Review -->|Changes requested| Repair
     Repair --> Lead
-    Review -->|Pass| Draft["Local branch and PR draft"]
+    Review -->|Pass| Draft["Local branch and PR or MR draft"]
 ```
 
 Codex leads by default. Use `--lead agy` to switch. Only assigned specialists launch. Each batch starts at one commit, with disjoint ownership for simultaneous edits. QA and review check the same candidate. The [full guide](docs/Herdr-Team-Guide.md) covers model preferences, skills, approval gates, recovery and cleanup.
@@ -116,6 +138,6 @@ Inspect the commit sequence with `herdteam status RUN_ID`. The [commit guide](do
 python3 -B -m unittest discover -s tests -v
 ```
 
-These tests exercise real Git worktrees with simulated agents and GitHub issue responses. For a live integration check, run the demo in Herdr.
+These tests exercise real Git worktrees with simulated agents and GitHub and GitLab issue responses. For a live integration check, run the demo in Herdr.
 
 Use trusted repositories only. Both providers can receive source code and issue context. A run starts from committed HEAD and excludes local edits. HerdTeam leaves publishing, merging and deployment to you.
