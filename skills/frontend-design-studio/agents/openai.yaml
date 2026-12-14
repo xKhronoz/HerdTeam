@@ -1,0 +1,14 @@
+interface:
+  display_name: Frontend Design Studio
+  short_description: Cohesive UI design, implementation, and review
+  default_prompt: Use $frontend-design-studio to design or refine this interface and
+    verify the result.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

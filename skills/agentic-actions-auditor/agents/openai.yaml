@@ -1,0 +1,13 @@
+interface:
+  display_name: Agentic Actions Auditor
+  short_description: Audit AI agent integrations in GitHub Actions
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+  brand_color: '#D83A34'
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

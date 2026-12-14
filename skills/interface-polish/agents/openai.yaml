@@ -1,0 +1,14 @@
+interface:
+  display_name: Interface Polish
+  short_description: Focused UI critique, accessibility, and finishing
+  default_prompt: Use $interface-polish to review this interface and prioritize concrete
+    improvements before making edits.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

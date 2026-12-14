@@ -1,0 +1,14 @@
+interface:
+  display_name: Agentic Engineering Guidelines
+  short_description: Coherent, scoped and verifiable coding
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+  default_prompt: Use $agentic-engineering-guidelines to implement this change with
+    coherent scope and risk-proportionate verification.
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

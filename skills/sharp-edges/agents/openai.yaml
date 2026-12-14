@@ -1,0 +1,13 @@
+interface:
+  display_name: Sharp Edges
+  short_description: Find error-prone APIs and dangerous configuration choices
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+  brand_color: '#D83A34'
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

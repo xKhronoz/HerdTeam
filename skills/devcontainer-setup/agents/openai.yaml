@@ -1,0 +1,14 @@
+interface:
+  display_name: Devcontainer Setup
+  short_description: Create devcontainers with least-privilege defaults
+  default_prompt: Use $devcontainer-setup to add a reviewed development container
+    with least-privilege defaults.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

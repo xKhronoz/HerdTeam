@@ -1,0 +1,12 @@
+interface:
+  display_name: Handoff
+  short_description: Compact a conversation into a handoff
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  allow_implicit_invocation: false
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas

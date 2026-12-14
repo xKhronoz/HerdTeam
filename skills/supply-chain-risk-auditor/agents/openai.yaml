@@ -1,0 +1,13 @@
+interface:
+  display_name: Supply Chain Risk Auditor
+  short_description: Assess dependency vulnerabilities and supply-chain risks
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+  brand_color: '#D83A34'
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
