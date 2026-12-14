@@ -1,6 +1,6 @@
 # HerdTeam
 
-Give one lead a prompt, a GitHub issue or a GitLab issue. HerdTeam coordinates OpenAI Codex and Google Antigravity in Herdr. Agents work in separate Git worktrees and deliver a local feature branch with a draft pull request (GitHub) or merge request (GitLab).
+Give one lead a prompt, a GitHub issue or a GitLab issue. HerdTeam coordinates OpenAI Codex and Google Antigravity in Herdr across one Git repository or a folder of repositories. Agents work in isolated Git worktrees. Each changed repository gets a local feature branch and a draft pull request (GitHub) or merge request (GitLab).
 
 [Full guide](docs/Herdr-Team-Guide.md) · [15 bundled skills](skills/README.md) · [Agent and model configuration](team.json)
 
@@ -88,6 +88,21 @@ herdteam run --security --approve --parallel 2 "Add project-level roles"
 
 The supervisor stays in the original shell. Use the tab ending in `-lead` for design decisions. Running `herdteam run` without a prompt lets you discuss the request there first.
 
+### Work across repositories
+
+In a parent folder containing independent Git checkouts such as `backend/`, `frontend/` and `workers/`, run one task across the project. Each example starts a separate run.
+
+```sh
+cd /path/to/data-platform
+herdteam run "Add CSV export across the API, UI and worker"
+herdteam run --repo backend --repo frontend "Add a filter and verify the UI against the API"
+herdteam run --issue-repo backend --issue 42
+```
+
+A plain folder selects its visible direct Git children. Inside a Git checkout, the current repository wins unless you specify child names with `--repo`. Repeat the option to limit what the team sees. Trust every selected repository before using `--auto`.
+
+One lead plans the work. Each writer edits one repository. QA and reviewers see the integrated checkouts side by side. Use `herdteam status RUN_ID` for the candidate commits and local drafts. See [workspace selection and delivery](docs/Herdr-Team-Guide.md#multi-repository-workspaces) for issue routing, paths and cleanup.
+
 ### Choose how approvals work
 
 | Command | Agent approvals | Supervisor |
@@ -156,7 +171,7 @@ flowchart TD
     Review -->|Pass| Draft["Local branch and PR or MR draft"]
 ```
 
-Codex leads by default. Use `--lead agy` to switch. Only assigned specialists launch. Each batch starts at one commit, with disjoint ownership for simultaneous edits. QA and review check the same candidate. The [full guide](docs/Herdr-Team-Guide.md) covers model preferences, skills, approval gates, recovery and cleanup.
+Codex leads by default. Use `--lead agy` to switch. Only assigned specialists launch. Each wave starts from a fixed commit per repository, with disjoint ownership for simultaneous edits. QA and review check the same set of commits. The [full guide](docs/Herdr-Team-Guide.md) covers model preferences, skills, approval gates, recovery and cleanup.
 
 ## Incremental commits
 

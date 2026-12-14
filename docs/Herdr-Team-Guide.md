@@ -1,8 +1,8 @@
 # HerdTeam guide
 
-Give one lead a task in a Git repository. The lead chooses who works on it, agrees on interfaces and assigns files. A local Python program opens the corresponding Codex and Antigravity tabs in Herdr, integrates the changes and sends the resulting commit to QA and review.
+Give one lead a task in a Git repository or a folder of related repositories. The lead chooses who works on it, agrees on interfaces and assigns files. A local Python program opens the corresponding Codex and Antigravity tabs in Herdr, integrates the changes and sends the resulting commit to QA and review.
 
-The result is a **local feature branch and a draft pull request (GitHub) or merge request (GitLab)** with verification evidence. You decide whether to publish. The program has no push, merge, deployment or issue-comment command.
+Each changed repository gets a **local feature branch and a draft pull request (GitHub) or merge request (GitLab)** with verification evidence. You decide whether to publish. The program has no push, merge, deployment or issue-comment command.
 
 ## Requirements and setup
 
@@ -153,6 +153,48 @@ herdteam run --approve --security "Add read-only project members."
 
 Each line starts a separate run. To talk first, enter `herdteam run` with no prompt and switch to the lead tab.
 
+### Multi-repository workspaces
+
+Open a Herdr desktop or TUI terminal in the folder containing your checkouts. For a project with `backend/`, `frontend/` and `workers/`, choose one command.
+
+```sh
+cd /path/to/data-platform
+herdteam run "Add CSV export from the UI through the API to the worker"
+herdteam run --repo backend --repo frontend --approve "Add a date filter to the API and UI"
+herdteam run --repo backend "Add regression tests for the filter"
+herdteam run --issue 42 --issue-repo backend
+```
+
+| Starting point | What HerdTeam selects |
+| --- | --- |
+| Inside a Git checkout | The enclosing repository, including when you start in a subdirectory |
+| Plain parent folder | Visible direct child checkouts, in name order. Discovery skips symlinks, hidden folders and ordinary directories. It never searches grandchildren. |
+| One or more `--repo NAME` options | Only those direct child repositories, even if the parent is a Git repository. Quote names containing spaces. |
+| Just one selected repository | The standard single-repository workflow and output paths |
+
+Each selected repository needs a committed HEAD and a Git identity. A linked worktree can be selected, but choose only one checkout of the same Git repository. If one project is uninitialized, finish its first commit or use `--repo` to select the others. Uncommitted changes, loose files from the parent folder and unselected folders stay out of the generated workspaces. All selected repositories are visible to the lead and verification agents. Select only repositories you trust and can share with both providers.
+
+For multiple repositories, `--issue` requires `--issue-repo NAME` to choose the selected origin that owns the issue. The issue provides context for the whole run. Only that repository's draft gets the automatic closing line. A repository with no net changes gets no draft. For a self-managed GitLab issue, include the matching `--gitlab-host HOST`.
+
+**Planning and verification**
+
+The lead sees the selected checkouts side by side. Each assignment names a repository and uses paths relative to its root. For example, two backend writers may each own `src/api.py` in different repositories. A role can appear once per repository in a plan. The lead records shared interfaces and orders dependent assignments in waves. The `--parallel` limit applies across the whole run.
+
+Writers work in individual detached checkouts. QA and reviewers receive fresh workspaces with all selected checkouts at the same set of integrated commits. Ask for a concrete cross-repository check, such as starting the API locally and exercising it with the frontend client. Include any required local fixtures and commands in the task. If the lead plans a repair, QA and review run again against the updated set of commits.
+
+**Results and recovery**
+
+One run ID covers all selected repositories. HerdTeam creates a local `feat/herdr-<run-id>` branch in each repository at its starting commit. The original checkouts stay on their current branches. Under the [run directory](#inspect-resume-and-clean-up), look for these paths.
+
+| Path | Contents |
+| --- | --- |
+| `candidate/<name>/` | Integrated checkout for that repository |
+| `drafts/<name>/title.txt` | Proposed title for a changed repository |
+| `drafts/<name>/pr.md` or `mr.md` | Local draft with QA and review evidence. GitLab uses `mr.md`. |
+| `run.json` | Repository names, starting commits, assignments and verified candidate commits |
+
+Use `herdteam status RUN_ID`, `herdteam resume RUN_ID` and `herdteam cleanup RUN_ID --dry-run` from the same installation. Resume reuses the saved selection and commit IDs. Keep the original repositories at their recorded paths. Cleanup checks all repositories before removing worktrees and keeps the local branches, reports and drafts. Allow disk space for one checkout per selected repository for each shared role.
+
 ### GitHub and GitLab issues
 
 Use `herdteam run --issue 42` for either service. The supervisor reads the fetch URL of `origin` and uses the project in that URL, including any GitLab subgroups. In a fork, check that the issue belongs to the fork. For GitLab, use the [project issue number (IID)](https://docs.gitlab.com/api/issues/#retrieve-a-project-issue) displayed as `#42`. Only the title, description and source URL go into the task. Comments are excluded. Review sensitive issues before sharing their contents with both providers.
@@ -257,7 +299,7 @@ Both commands request automatic review. The second also asks for stage approval 
 | [Codex CLI](https://developers.openai.com/codex/cli/reference/) | `--approve-for-me` uses automatic review with the workspace-write sandbox. | The demo passes a temporary [project trust setting](https://developers.openai.com/codex/config-reference/) for the exact checkout. Real projects use Codex's own trust decision, so the first session can ask about the repository. |
 | [Antigravity CLI](https://antigravity.google/docs/cli/reference/) | `--sandbox --mode auto` requests automatic review of commands. | For each automatic session, `--settings` supplies the agent's exact checkout in `trustedWorkspaces`. |
 
-HerdTeam verifies that the checkout is a detached worktree of the run's repository. It passes the agent's own mailbox through `--add-dir`. HerdTeam does not edit either provider's global trust list. Use automatic review only when you trust the repository's code, hooks and configuration.
+HerdTeam verifies each agent checkout against its source Git repository. In a workspace, a shared role starts in a generated folder containing only its detached child checkouts. A writer starts inside its assigned detached checkout. It passes the agent's own mailbox through `--add-dir`. HerdTeam does not edit either provider's global trust list. Use automatic review only when you trust the repository's code, hooks and configuration.
 
 **If a tab still needs attention**, check for sign-in, project or hook trust, tool permissions, account restrictions or a question from the agent. Provider policies can block requests. [Antigravity auto mode](https://antigravity.google/docs/learn/permissions-and-unattended-runs/) may be unavailable on some accounts or hosts. The supervisor never sends approval keystrokes. If the installed CLIs lack the required flags, update them or use `herdteam demo --no-auto` or a regular `herdteam run`.
 
@@ -306,7 +348,7 @@ Finish any runs that used the older, single-commit report format before upgradin
 
 1. **Plan.** The lead inspects the code and baseline, specifies acceptance criteria and checks, and groups assignments by dependency. Parallel roles must have disjoint literal file or directory paths.
 2. **Build.** Each writer gets a detached Git worktree at the batch's starting commit. The supervisor sends a short Herdr prompt referencing a private brief. Every role must write a structured result tied to the expected commit as its last file operation. HerdTeam waits for a working agent to settle when status is available. For a CLI without status reporting, the written handoff signals completion. An idle terminal alone never counts as success.
-3. **Integrate.** The supervisor checks changed paths against declared ownership and the writer's report, stages the listed files, runs whitespace checks, commits each increment locally and cherry-picks the ordered commits onto `feat/herdr-<run-id>`. Conflicts halt integration. A later batch receives the updated commit.
+3. **Integrate.** The supervisor checks changed paths against declared ownership and the writer's report, stages the listed files, runs whitespace checks, commits each increment locally and cherry-picks the ordered commits onto `feat/herdr-<run-id>`. Conflicts halt integration. The next wave receives the updated commits.
 4. **Verify.** QA reports each required check, command or manual action, observed result and exit status. The reviewer receives the same commit and QA report. A failure goes to the original lead for a bounded correction and fresh verification. An unavailable check blocks progress.
 5. **Deliver.** The supervisor checks for a clean candidate, matching commit IDs and passing verdicts. It runs `git diff --check` and saves `title.txt` and the draft (`mr.md` or `pr.md`) outside the repository. Review the actual diff and evidence before publication. Test evidence is reported by the QA agent. The supervisor validates its structure and commit ID, without independently repeating every test. Remote CI remains a separate check.
 
