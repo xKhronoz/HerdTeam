@@ -60,7 +60,7 @@
     "release": {
       "kind": "codex", "model": "sol", "effort": "medium",
       "skills": ["handoff", "unslop"],
-      "mission": "Read the final diff and supplied evidence. Draft a short human-readable PR title and Markdown body with intent, changes, acceptance coverage, limitations and rollback notes. The controller appends exact SHA and checks. Do not push, open a PR or change files in the repository."
+      "mission": "Read the final diff and supplied evidence. Draft a short title and Markdown description for the requested pull request or merge request. Cover intent, changes, acceptance, limitations and rollback. The supervisor adds the issue reference, commit and checks. Do not push, publish or change files in the repository."
     }
   }
 }

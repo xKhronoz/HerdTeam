@@ -316,6 +316,56 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(get.call_args.args[0].full_url,
                              "https://gitlab.com/api/v4/projects/org%2Fsub%2Fproject/issues/30")
 
+    def test_gitlab_issue_to_merge_request_across_resume(self):
+        ht.git(self.repo, "remote", "add", "origin", "git@gitlab.com:group/sub/repo.git")
+        self.args.issue = 42
+        self.args.lead = "agy"
+        cli = self.base / "glab"
+        cli.write_text("""#!/bin/sh
+test "$*" = 'api --hostname gitlab.com --method GET projects/group%2Fsub%2Frepo/issues/42' || exit 1
+echo '{"web_url":"https://gitlab.com/group/sub/repo/-/issues/42","iid":42,"title":"Greet","description":"Say hi"}'
+""")
+        cli.chmod(0o700)
+        with patch.dict(os.environ, PATH=str(self.base) + os.pathsep + os.environ["PATH"]):
+            team = ht.launch(self.args)
+        cli.unlink()
+        ht.git(self.repo, "remote", "remove", "origin")
+        resumed = ht.Team(team.root)
+        resumed.execute()
+        self.assertEqual(self.agents.briefs[0]["request"]["issue"]["body"], "Say hi")
+        self.assertEqual(self.agents.briefs[0]["request"]["prompt"], "example")
+        self.assertIn("GitLab merge request", self.agents.briefs[-1]["instructions"])
+        self.assertEqual(resumed.roles["lead"]["kind"], "agy")
+        body = (team.root / "mr.md").read_text()
+        self.assertIn(resumed.s["candidate"], body)
+        self.assertEqual(body.count("Closes #42"), 1)
+        self.assertIn("## Verification", body)
+        self.assertEqual((team.root / "title.txt").read_text().strip(), "Greet by name")
+        self.assertFalse((team.root / "pr.md").exists())
+        with patch("builtins.print") as output:
+            ht.status(ht.Team(team.root))
+            output.assert_called_with("Local candidate", resumed.s["candidate"], team.root / "mr.md")
+
+    def test_gitlab_brief_without_issue_and_legacy_draft(self):
+        ht.git(self.repo, "remote", "add", "origin", "https://gitlab.com/group/project.git")
+        with patch.object(ht, "issue_text") as lookup:
+            team = ht.launch(self.args)
+            lookup.assert_not_called()
+        self.assertEqual(team.draft.name, "mr.md")
+        del team.s["request"]["forge"]
+        team.checkpoint()
+        self.assertEqual(ht.Team(team.root).draft.name, "pr.md")
+
+    def test_github_draft_still_closes_issue(self):
+        ht.git(self.repo, "remote", "add", "origin", "https://github.com/org/repo.git")
+        self.args.issue = 9
+        with patch.object(ht, "issue_text", return_value=dict(title="Task", body="Hello")):
+            team = ht.launch(self.args)
+        team.execute()
+        self.assertEqual(team.draft.name, "pr.md")
+        self.assertIn("Closes #9", team.draft.read_text())
+        self.assertFalse((team.root / "mr.md").exists())
+
     def test_self_managed_requires_matching_trusted_host(self):
         ht.git(self.repo, "remote", "add", "origin", "ssh://git@code.example.org:2222/org/sub/repo.git")
         self.args.issue = 14

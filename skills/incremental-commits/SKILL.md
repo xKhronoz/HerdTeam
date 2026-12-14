@@ -17,7 +17,7 @@ description: Plan and deliver small, reviewable Conventional Commits while imple
 - Use `type(scope): imperative description`. Choose a short, stable component such as `auth` or `audit-log`. Describe the observable change, avoiding vague subjects such as "update files". Use lowercase type and scope, no final period and at most 72 characters for the subject in HerdTeam.
 - Choose `feat` for a new capability, `fix` for a defect, or `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `style`, `chore` or `revert` as appropriate. Choose by the change's purpose, independently of your role.
 - Leave a blank line after the subject. Explain the prior problem or constraint, why this change addresses it, and material consequences or trade-offs. Use concrete details from the diff. Keep the body distinct from the subject. Include checks only when actually run.
-- For an incompatible change use `type(scope)!: description` and end the body with a separate `BREAKING CHANGE: ...` paragraph explaining migration. Include `Refs: #123` only when the issue is known and relevant. Reserve closing keywords for the approved PR.
+- For an incompatible change use `type(scope)!: description` and end the body with a separate `BREAKING CHANGE: ...` paragraph explaining migration. Include `Refs: #123` only when the issue is known and relevant. Reserve closing keywords for the approved pull request or merge request.
 
 ```text
 fix(audit): preserve the project filter in CSV exports

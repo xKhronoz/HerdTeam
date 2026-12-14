@@ -311,11 +311,11 @@ REPORTS = {
     "qa": dict(results=[dict(check="exact string from plan.checks", command="actual command or manual steps",
                               exit=0, evidence="observed outcome")], coverage="observed behavior for each criterion"),
     "review": dict(findings=[]),
-    "release": dict(title="concise PR title", body="concise Markdown PR body")
+    "release": dict(title="concise title", body="concise Markdown description")
 }
 
 
-def guidance(role):
+def guidance(role, draft_kind="pull request"):
     if role == "lead":
         return PLAN
     if role in WRITERS:
@@ -327,7 +327,8 @@ def guidance(role):
         return ("No repository edits. Include one result per required check, matching its text exactly. "
                 "Use FAIL for a defect, BLOCKED for an unavailable check, OK only if all pass.")
     if role == "release":
-        return "No repository edits. Write the PR content only to the JSON report."
+        return (f"No repository edits. Write the {draft_kind} title and description only to the JSON report. "
+                "The supervisor adds any issue closing line and verification evidence. Do not duplicate them.")
     return ("No repository edits. Use FAIL with findings as a list of strings (path, line, consequence "
             "and correction) for actionable defects and BLOCKED for unverifiable claims. "
             "OK means a passing review with an empty findings array.")
@@ -341,6 +342,10 @@ class Team:
         self.repo = Path(self.s["repo"])
         self.tree = self.root / "candidate"
         self.roles = self.s["roles"]
+        # Older runs produced pr.md. Keep the original target even if origin changes on resume.
+        gitlab = self.s["request"].get("forge") == "gitlab"
+        self.draft = self.root / ("mr.md" if gitlab else "pr.md")
+        self.draft_kind = "GitLab merge request" if gitlab else "pull request"
 
     def checkpoint(self):
         save(self.state, self.s)
@@ -375,7 +380,7 @@ class Team:
         require(not result.exists(), f"Stale response at {result}")
         brief_path = box / f"{key}.brief.json"
         schema = REPORTS.get(role, REPORTS["writer" if role in WRITERS else "review"])
-        brief = dict(rules=RULES, role=role, mission=spec["mission"], instructions=guidance(role),
+        brief = dict(rules=RULES, role=role, mission=spec["mission"], instructions=guidance(role, self.draft_kind),
                      checkout=str(tree), checkout_sha=start, base_sha=self.s["base"], candidate_sha=sha,
                      request=self.s["request"], skills=role_skills(spec, box / key), context=context,
                      result_path=str(result), expected_shape={"sha": sha, "status": "OK",
@@ -471,7 +476,7 @@ class Team:
                 return None
         elif role == "release":
             require(status == "OK" and nonempty(data.get("title")) and nonempty(data.get("body")),
-                    f"Incomplete PR draft at {path}")
+                    f"Incomplete {self.draft_kind} draft at {path}")
         elif role == "qa":
             if status == "OK":
                 evidence = data.get("results")
@@ -641,13 +646,13 @@ class Team:
         body.extend(f"- {r['check']} — `{r['command']}` (exit {r['exit']}) — {r['evidence']}" for r in qa["results"])
         body.append("## Independent review")
         body.extend(f"- {role} · {r['summary']}" for role, r in reviews.items())
-        for name, txt in (("pr.md", "\n\n".join(body)), ("title.txt", draft["title"].splitlines()[0])):
-            path = self.root / name
+        for path, txt in ((self.draft, "\n\n".join(body)), (self.root / "title.txt", draft["title"].splitlines()[0])):
             require(not path.is_symlink(), "Unsafe draft path")
             path.write_text(txt + "\n")
         s["candidate"] = head
         self.checkpoint()
-        print(f"Local candidate {head}\nCheckout {self.tree}\nDraft {self.root / 'pr.md'}\nNo push or PR was made.")
+        print(f"Local candidate {head}\nCheckout {self.tree}\nDraft {self.draft}\n"
+              f"No push or {self.draft_kind} was made.")
 
 
 def project_origin(repo, gitlab_host=None):
@@ -788,7 +793,7 @@ def status(team):
             print(f"  {item.get('integrated', item['sha'])[:12]} {item['subject']}")
     if "candidate" in s:
         clean(team.tree, s["candidate"])
-        print("Local candidate", s["candidate"], team.root / "pr.md")
+        print("Local candidate", s["candidate"], team.draft)
 
 
 def cleanup(team):
