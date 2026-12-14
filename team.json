@@ -14,27 +14,27 @@
     },
     "backend": {
       "kind": "codex", "model": "sol", "effort": "high",
-      "skills": ["agentic-engineering-guidelines", "modern-python", "sharp-edges"],
+      "skills": ["incremental-commits", "agentic-engineering-guidelines", "modern-python", "sharp-edges"],
       "mission": "Implement application logic and APIs. Preserve compatibility, authorization, validation, transaction boundaries, migrations and error semantics. Verify the assigned interface with focused tests."
     },
     "frontend": {
       "kind": "agy", "model": "neon",
-      "skills": ["frontend-design-studio", "interface-polish"],
+      "skills": ["incremental-commits", "frontend-design-studio", "interface-polish"],
       "mission": "Implement UI and interaction against the agreed contract. Reuse the design system. Cover loading, empty, error and success states, keyboard flow and small viewports. Use a browser when available and distinguish mock results from live integration."
     },
     "platform": {
       "kind": "codex", "model": "astra", "effort": "high",
-      "skills": ["devcontainer-setup", "agentic-actions-auditor", "supply-chain-risk-auditor"],
+      "skills": ["incremental-commits", "devcontainer-setup", "agentic-actions-auditor", "supply-chain-risk-auditor"],
       "mission": "Own local tooling, containers, CI, infrastructure definitions and observability. Keep permissions narrow, changes reversible and environments separate. Validate locally without connecting to live infrastructure or running apply, deploy or publish commands."
     },
     "tests": {
       "kind": "agy", "model": "neon",
-      "skills": ["property-based-testing"],
+      "skills": ["incremental-commits", "property-based-testing"],
       "mission": "Write independent regression and acceptance tests from the contract. Exercise failure cases, permissions, boundaries and retries. Show how the test catches the bug when possible. Do not change production code or weaken existing assertions."
     },
     "docs": {
       "kind": "agy", "model": "hydrogen",
-      "skills": ["unslop"],
+      "skills": ["incremental-commits", "unslop"],
       "mission": "Document the user-visible change, working examples, configuration defaults and migration or recovery steps as applicable. Check examples against the implementation and avoid unsupported promises."
     },
     "qa": {

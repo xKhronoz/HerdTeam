@@ -29,6 +29,8 @@ class SimulatedAgents:
         self.panes = []
         self.briefs = []
         self.qa = "pass"
+        self.multiple = False
+        self.interrupt = False
 
     def __call__(self, *args, **kwargs):
         self.calls.append(args)
@@ -68,8 +70,26 @@ class SimulatedAgents:
             else:
                 assert not (tree / "api.py").exists()
                 content = "Hello world\n"
+            assert "commit_skill" in brief
+            assert ht.git(tree, "rev-parse", "HEAD") == brief["checkout_sha"]
+            subject = {"tests": "test(greeting): cover the integrated greeting",
+                       "backend": "feat(greeting): greet a user by name",
+                       "frontend": "feat(view): display the greeting"}[role]
+            more = False
+            if self.multiple and role == "backend":
+                if brief.get("completed"):
+                    assert (tree / file).read_text() == content
+                    assert ht.git(tree, "status", "--porcelain") == ""
+                    content = "def greet(name): return 'Hello ' + name.strip()\n"
+                    subject = "fix(greeting): trim spaces around names"
+                else:
+                    more = True
             (tree / file).write_text(content)
-            reply.update(files=[file], evidence="local")
+            reply.update(sha=brief["checkout_sha"], files=[file], more=more, evidence="local",
+                         commit=dict(subject=subject, body="Keep the greeting consistent across views."))
+            if self.interrupt and brief.get("completed"):
+                reply.update(status="BLOCKED", summary="Pending test environment")
+
         elif role == "qa":
             ht.command(ht.sys.executable, "-B", "check.py", cwd=tree)
             reply.update(coverage="Greeting verified", results=[
@@ -146,6 +166,54 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(ht.git(self.repo, "rev-parse", team.s["branch"]), team.s["candidate"])
         self.assertFalse(team.tree.exists())
 
+    def test_multiple_commits_in_same_file(self):
+        self.agents.multiple = True
+        team = ht.launch(self.args)
+        team.execute()
+        job = team.s["jobs"]["r0-backend"]
+        first, second = job["increments"]
+        self.assertEqual(ht.git(team.repo, "rev-parse", second["sha"] + "^"), first["sha"])
+        self.assertEqual(ht.git(team.repo, "rev-parse", second["integrated"] + "^"), first["integrated"])
+        self.assertNotEqual(first["result"], second["result"])
+        self.assertEqual(len([c for c in self.agents.calls
+                              if c[:2] == ("agent", "start") and c[2] == job["name"]]), 1)
+        messages = ht.git(team.tree, "log", "--reverse", "--format=%B", team.s["base"] + "..HEAD")
+        self.assertIn("feat(greeting): greet a user by name\n\nKeep the greeting", messages)
+        self.assertIn("fix(greeting): trim spaces around names", messages)
+        self.assertEqual(ht.git(team.tree, "rev-list", "--count", team.s["base"] + "..HEAD"), "4")
+        for brief in self.agents.briefs:
+            self.assertEqual("commit_skill" in brief, brief["role"] in ht.WRITERS)
+        self.assertEqual(team.s["candidate"], team.s["jobs"]["r0-qa"]["sha"])
+
+    def test_resume_between_increments(self):
+        self.agents.multiple = self.agents.interrupt = True
+        team = ht.launch(self.args)
+        with self.assertRaisesRegex(ht.Stop, "Pending test environment"):
+            team.execute()
+        job = team.s["jobs"]["r0-backend"]
+        self.assertEqual(len(job["increments"]), 1)
+        self.assertEqual(ht.git(team.tree, "rev-parse", "HEAD"), team.s["base"])
+        result = Path(job["result"])
+        next_reply = ht.read(result)
+        ht.save(result, dict(next_reply, status="OK", sha=team.s["base"]))
+        with self.assertRaisesRegex(ht.Stop, "Wrong result SHA"):
+            ht.Team(team.root).execute()
+        ht.save(result, dict(next_reply, status="OK"))
+        resumed = ht.Team(team.root)
+        resumed.execute()
+        self.assertEqual(len(resumed.s["jobs"]["r0-backend"]["increments"]), 2)
+        self.assertEqual(len([b for b in self.agents.briefs if b["role"] == "backend"]), 2)
+
+    def test_invalid_message_leaves_index_untouched(self):
+        team = ht.launch(self.args)
+        tree = team.checkout("bad-message", team.s["base"])
+        (tree / "README.md").write_text("Updated guide\n")
+        report = dict(files=["README.md"], commit=dict(subject="docs: vague", body="Incomplete"))
+        with self.assertRaisesRegex(ht.Stop, "type"):
+            ht.commit_work(tree, team.s["base"], dict(owns=["README.md"]), report)
+        self.assertEqual(ht.git(tree, "diff", "--cached"), "")
+        self.assertEqual(ht.git(tree, "rev-parse", "HEAD"), team.s["base"])
+
     def test_repair_reverifies(self):
         self.agents.qa = "fail-once"
         team = ht.launch(self.args)
@@ -213,7 +281,9 @@ class WorkflowTests(unittest.TestCase):
         (tree / "README.md").rename(tree / "read me!.md")
         files = ["README.md", "read me!.md"]
         sha = ht.commit_work(tree, team.s["base"], dict(owns=files, role="docs"),
-                             dict(files=files, summary="Rename"))
+                             dict(files=files, summary="Rename",
+                                commit=dict(subject="docs(readme): rename the guide",
+                                            body="Match the filename used in the example.")))
         self.assertEqual(ht.changes(tree, team.s["base"], sha), set(files))
 
     def test_public_github_issue(self):
@@ -259,6 +329,17 @@ class WorkflowTests(unittest.TestCase):
 
 
 class Validation(unittest.TestCase):
+    def test_conventional_messages(self):
+        good = dict(subject="feat(api)!: require explicit pagination",
+                    body="Bound memory for large requests.\n\nBREAKING CHANGE: Send a page size.")
+        self.assertEqual(ht.commit_message(good), (good["subject"], good["body"]))
+        for bad in [None, {}, dict(good, subject="backend: update api"), dict(good, subject="feat: add page"),
+                    dict(good, subject="chore(ci): " + "x" * 63), dict(good, subject="fix(api): add\nx"),
+                    dict(good, body=""), dict(good, body="No migration instructions."),
+                    dict(subject="docs(api): explain paging", body="explain paging")]:
+            with self.subTest(bad=bad), self.assertRaises(ht.Stop):
+                ht.commit_message(bad)
+
     def test_scopes(self):
         for path in ("backend/../src", "api.py/sub", "API.py", "src/*", ".", "/tmp", ".git", "aa\\bb"):
             plan = copy.deepcopy(PLAN)

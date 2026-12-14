@@ -20,6 +20,7 @@ HOME = Path.home()
 STATE = Path(os.getenv("HERDTEAM_HOME", HOME / ".local/state/herdr-team")).expanduser().resolve()
 CONFIG = Path(os.getenv("HERDTEAM_CONFIG", HERE / "team.json")).expanduser()
 WRITERS = ("backend", "frontend", "platform", "tests", "docs")
+COMMIT_SKILL = HERE / "skills/incremental-commits/SKILL.md"
 MAX_REPAIRS = 2
 
 
@@ -118,7 +119,7 @@ def flags(role, box):
 def skills(role):
     paths = []
     for name in role["skills"]:
-        for root in (HOME / ".agents/skills", HOME / ".gemini/config/skills", HOME / ".codex/skills"):
+        for root in (HERE / "skills", HOME / ".agents/skills", HOME / ".gemini/config/skills", HOME / ".codex/skills"):
             path = root / name / "SKILL.md"
             if path.is_file():
                 paths.append(str(path))
@@ -210,6 +211,29 @@ def check_scope(paths, roots):
                 f"Review sensitive file manually: {path!r}")
 
 
+SUBJECT = re.compile(
+    r"(?:feat|fix|docs|test|refactor|perf|build|ci|style|chore|revert)"
+    r"\([a-z0-9][a-z0-9._/-]*\)(!?): (\S.*)"
+)
+
+
+def commit_message(message):
+    require(isinstance(message, dict), "Supply a commit object with subject and body")
+    subject, body = message.get("subject"), message.get("body")
+    match = SUBJECT.fullmatch(subject) if nonempty(subject) else None
+    require(match and len(subject) <= 72 and subject == subject.strip()
+            and not re.search(r"[\x00-\x1f\x7f]", subject) and not subject.endswith("."),
+            "Expected type(scope): description, up to 72 characters, no trailing period")
+    require(nonempty(body) and not re.search(r"[\x00-\x08\x0b-\x1f\x7f]", body)
+            and body.strip().casefold() not in {subject.casefold(), match[2].casefold()},
+            "Explain the reason for this change in a distinct commit body")
+    body = body.strip()
+    if match[1]:
+        require(re.search(r"\n\nBREAKING CHANGE: \S", body),
+                "Explain migration in a separate BREAKING CHANGE footer")
+    return subject, body
+
+
 def commit_work(tree, base, job, report):
     require(git(tree, "rev-parse", "HEAD") == base, f"Worker moved HEAD in {tree}")
     require(not git(tree, "branch", "--show-current"), f"Worker changed branches in {tree}")
@@ -217,12 +241,15 @@ def commit_work(tree, base, job, report):
     check_scope(paths, job["owns"])
     require(strings(report.get("files")) and paths == set(report["files"]),
             f"Declared files differ from actual edits in {tree}. Actual paths {sorted(paths)!r}")
+    subject, body = commit_message(report.get("commit"))
     git(tree, "--literal-pathspecs", "add", "-A", "--", *sorted(paths))
     require(names(tree, "diff", "--cached", "--no-renames", "--name-only", "-z", base, "--") == paths, "Staged paths differ from handoff")
     git(tree, "diff", "--cached", "--check")
-    git(tree, "commit", "-m", f"{job['role']}: {report['summary'].splitlines()[0][:100]}")
+    git(tree, "commit", "-m", subject, "-m", body)
     sha = git(tree, "rev-parse", "HEAD")
     clean(tree, sha)
+    require(git(tree, "show", "-s", "--format=%P", sha) == base, "Worker parent mismatch")
+    require(git(tree, "show", "-s", "--format=%s", sha) == subject, "Commit subject changed")
     require(changes(tree, base, sha) == paths, "Post-commit paths differ from handoff")
     return sha
 
@@ -257,7 +284,9 @@ REPORTS = {
                  acceptance=["observable criterion"], checks=["required check or command"],
                  baseline="observed commands, results and gaps", security=False,
                  waves=[[dict(role="backend", task="bounded assignment", owns=["src/example.py"])]]),
-    "writer": dict(files=["every changed path including deletions"], evidence="checks, results and gaps"),
+    "writer": dict(files=["paths changed this increment, including deletions"], evidence="checks and results",
+                   commit=dict(subject="type(scope): imperative description",
+                               body="Explain the problem, the change and why it works."), more=False),
     "qa": dict(results=[dict(check="exact string from plan.checks", command="actual command or manual steps",
                               exit=0, evidence="observed outcome")], coverage="observed behavior for each criterion"),
     "review": dict(findings=[]),
@@ -269,8 +298,10 @@ def guidance(role):
     if role == "lead":
         return PLAN
     if role in WRITERS:
-        return ("Edit only assignment.owns. Leave changes unstaged. List every actual repository change. "
-                "Report validation gaps honestly. Use BLOCKED for incomplete work.")
+        return ("Use the embedded commit_skill in HerdTeam mode. Implement ONE coherent increment "
+                "within context.assignment.owns. Leave edits unstaged. Report against checkout_sha. "
+                "Set more=true to receive another turn for remaining work, false when complete. "
+                "Use BLOCKED if you cannot proceed.")
     if role == "qa":
         return ("No repository edits. Include one result per required check, matching its text exactly. "
                 "Use FAIL for a defect, BLOCKED for an unavailable check, OK only if all pass.")
@@ -308,7 +339,7 @@ class Team:
         if key in jobs:
             require(jobs[key]["sha"] == sha, f"Changed input for {key}")
             job = jobs[key]
-            if job["phase"] == "starting":
+            if job["phase"] in {"starting", "continuing"}:
                 self.ready(job)
                 self.submit(job)
             return
@@ -328,6 +359,8 @@ class Team:
                      request=self.s["request"], skills=skills(spec), context=context,
                      result_path=str(result), expected_shape={"sha": sha, "status": "OK",
                                                                "summary": "factual summary", **schema})
+        if role in WRITERS:
+            brief["commit_skill"] = COMMIT_SKILL.read_text()
         save(brief_path, brief)
         name = f"ht-{self.s['id']}-{stem}"
         job = dict(role=role, name=name, tree=str(tree), sha=sha, start=start, result=str(result),
@@ -371,7 +404,13 @@ class Team:
         herdr("agent", "wait", job["name"], "--until", "idle", "--until", "done",
               "--timeout", "120000", timeout=130)
 
-    def collect(self, key):
+    def collect(self, key, assignment=None):
+        while True:
+            reply = self.collect_one(key, assignment)
+            if reply is not None:
+                return reply
+
+    def collect_one(self, key, assignment):
         job = self.s["jobs"][key]
         if "reply" in job:
             return job["reply"]
@@ -386,7 +425,8 @@ class Team:
             time.sleep(2)
         self.ready(job)
         data = read(path)
-        require(isinstance(data, dict) and data.get("sha") == job["sha"], f"Wrong result SHA at {path}")
+        start = job.get("commit", job["sha"])
+        require(isinstance(data, dict) and data.get("sha") == start, f"Wrong result SHA at {path}")
         require(nonempty(data.get("summary")), f"Missing summary in {path}")
         role = job["role"]
         status = data.get("status")
@@ -398,6 +438,16 @@ class Team:
             validate_plan(data)
         elif role in WRITERS:
             require(status == "OK" and nonempty(data.get("evidence")), f"Missing worker evidence or failure at {path}")
+            require(type(data.get("more")) is bool, f"Set more to true or false in {path}")
+            require(assignment and assignment["role"] == role, "Writer assignment missing")
+            sha = commit_work(Path(job["tree"]), start, assignment, data)
+            job["commit"] = sha
+            job.setdefault("increments", []).append(dict(sha=sha, subject=data["commit"]["subject"],
+                                                         evidence=data["evidence"], result=str(path)))
+            print(f"  {sha[:12]} {data['commit']['subject']}", flush=True)
+            if data["more"]:
+                self.next_increment(key, job)
+                return None
         elif role == "release":
             require(status == "OK" and nonempty(data.get("title")) and nonempty(data.get("body")),
                     f"Incomplete PR draft at {path}")
@@ -417,29 +467,55 @@ class Team:
         self.checkpoint()
         return data
 
+    def next_increment(self, key, job):
+        # Keep each report immutable and give the same writer a fresh, SHA-bound turn.
+        box = Path(job["brief"]).parent
+        number = len(job["increments"]) + 1
+        request = box / f"{key}.{number}.brief.json"
+        result = box / f"{key}.{number}.result.json"
+        require(not result.exists(), f"Unexpected previous response at {result}")
+        brief = read(Path(job["brief"]))
+        brief.update(checkout_sha=job["commit"], result_path=str(result),
+                     completed=[dict(sha=i["sha"], subject=i["subject"]) for i in job["increments"]])
+        brief["expected_shape"]["sha"] = job["commit"]
+        save(request, brief)
+        job.update(brief=str(request), result=str(result), phase="continuing")
+        self.checkpoint()
+        self.submit(job)
+
     def integrate(self, key, job, base, head):
         entry = self.s["jobs"][key]
         if "integrated" in entry:
             require(entry["parent"] == head, "Unexpected integration history")
             return entry["integrated"]
         clean(self.tree, head)
-        if "commit" not in entry:
-            sha = commit_work(Path(entry["tree"]), base, job, entry["reply"])
-            entry["commit"] = sha
-            self.checkpoint()
-        sha = entry["commit"]
-        require(git(self.repo, "rev-parse", sha + "^") == base, "Worker parent mismatch")
-        check_scope(changes(self.repo, base, sha), job["owns"])
+        increments = entry.get("increments")
+        require(increments and "reply" in entry, f"No completed increments for {key}")
+        shas = [item["sha"] for item in increments]
+        clean(Path(entry["tree"]), shas[-1])
+        parent = base
+        for sha in shas:
+            require(git(self.repo, "show", "-s", "--format=%P", sha) == parent, "Worker parent mismatch")
+            check_scope(changes(self.repo, parent, sha), job["owns"])
+            parent = sha
         try:
-            git(self.tree, "cherry-pick", sha)
+            git(self.tree, "cherry-pick", *shas)
         except Stop:
-            if Path(git(self.tree, "rev-parse", "--path-format=absolute", "--git-path", "CHERRY_PICK_HEAD")).exists():
+            if any(Path(git(self.tree, "rev-parse", "--path-format=absolute", "--git-path", marker)).exists()
+                   for marker in ("CHERRY_PICK_HEAD", "sequencer")):
                 with contextlib.suppress(Stop):
                     git(self.tree, "cherry-pick", "--abort")
             raise
         result = git(self.tree, "rev-parse", "HEAD")
         clean(self.tree, result)
-        require(changes(self.tree, head, result) == changes(self.repo, base, sha), "Integrated paths changed")
+        picked = git(self.tree, "rev-list", "--reverse", f"{head}..{result}").splitlines()
+        require(len(picked) == len(shas), "Integrated commit count changed")
+        for item, original, actual in zip(increments, shas, picked):
+            require(changes(self.tree, actual + "^", actual) == changes(self.repo, original + "^", original),
+                    "Integrated paths changed")
+            require(git(self.tree, "show", "-s", "--format=%B", actual)
+                    == git(self.repo, "show", "-s", "--format=%B", original), "Integrated message changed")
+            item["integrated"] = actual
         entry.update(parent=head, integrated=result, phase="integrated")
         self.checkpoint()
         return result
@@ -487,8 +563,8 @@ class Team:
                     for tag, job in batch:
                         writers.add(self.roles[job["role"]]["kind"])
                         self.dispatch(tag, job["role"], base, dict(plan=plan, assignment=job, feedback=failed))
-                    for tag, _ in batch:
-                        self.collect(tag)
+                    for tag, job in batch:
+                        self.collect(tag, job)
                 for tag, job in jobs:
                     head = self.integrate(tag, job, base, head)
             qa_key = prefix + "-qa"
@@ -590,7 +666,8 @@ def make_demo():
         '    def test_greeting(self):\n        self.assertEqual(greet("Sam"), "Hello, Sam!")\n')
     (repo / ".gitignore").write_text("__pycache__/\n")
     git(repo, "add", "greeting.py", "test_greeting.py", ".gitignore")
-    git(repo, "commit", "-m", "Local demo baseline")
+    git(repo, "commit", "-m", "chore(demo): initialize the greeting example",
+        "-m", "Provide a minimal baseline for testing a change across both providers.")
     print("Local demo repo", repo)
     os.chdir(repo)
     return ("Make greet strip surrounding whitespace and greet blank names as Guest. Keep ordinary "
@@ -639,6 +716,8 @@ def status(team):
         if phase == "sent" and Path(job["result"]).exists():
             phase = "report available"
         print(f"{job['name']:30} {phase:18} {job.get('pane', '-'):10} {job.get('integrated','')[:12]}")
+        for item in job.get("increments", []):
+            print(f"  {item.get('integrated', item['sha'])[:12]} {item['subject']}")
     if "candidate" in s:
         clean(team.tree, s["candidate"])
         print("Local candidate", s["candidate"], team.root / "pr.md")
