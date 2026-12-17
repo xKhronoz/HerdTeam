@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import termios
+import textwrap
 import time
 import tty
 import unicodedata
@@ -715,6 +716,7 @@ class Dashboard:
         gates = "stage approvals" if s["manual"] else "continuous"
         if not compact:
             add(f"{s['branch']}   ·   {team.runtime.upper()}   ·   {approvals}   ·   {gates}", "2")
+            add()
         def count(number, noun):
             return f"{number} {noun}" + ("" if number == 1 else "s")
 
@@ -734,6 +736,8 @@ class Dashboard:
                     stats[-1] += " in " + count(len(groups), "group")
         if compact:
             stats = [stats[0], stats[-1]]
+        elif len("   ·   ".join(stats)) > width:
+            stats = [stats[0], *stats[3:]]
         add("   ·   ".join(stats))
 
         stages = ("Plan", "Build", "QA", "Review", "Draft")
@@ -755,8 +759,14 @@ class Dashboard:
             lines.append(("  ──  " if width >= 60 else "  ").join(steps))
         else:
             add("Stage  " + stages[index])
+        if not compact:
+            add()
         if s.get("cleanup_started"):
             add(f"Retry cleanup for {s['id']}", "1;33")
+        elif hold == "stopped":
+            add("Dispatch stopped. Use /restart to continue.", "1;33")
+        elif hold == "steering":
+            add("Review the proposal with /steering.", "1;33")
         elif exhausted:
             command = f"herdteam resume {s['id']} --repairs {max(DEFAULT_REPAIRS, used + 1)}"
             if width >= len(command) + 8:
@@ -765,8 +775,11 @@ class Dashboard:
                 for start in range(0, len(command), width):
                     add(command[start:start + width], "1;33")
         elif self.alerts:
-            for alert in self.alerts:
+            shown = self.alerts[:1 if compact else 3] if live else self.alerts
+            for alert in shown:
                 add("! " + alert, "1;33")
+            if len(self.alerts) > len(shown):
+                add(f"+{len(self.alerts) - len(shown)} more · /permissions", "1;33")
         elif done:
             add("Local drafts only. Nothing published.", "32")
         elif self.event and live:
@@ -775,7 +788,9 @@ class Dashboard:
         if plan and not compact:
             add("Goal    " + plan["goal"])
 
-        rule(f"REPAIR {used}" if used else "INITIAL ROUND")
+        if not compact and lines[-1] and (not live or height >= 21):
+            add()
+        rule(f"AGENTS  /  REPAIR {used}" if used else "AGENTS  /  INITIAL ROUND")
         fields = [("Agent", 15), ("Provider", 12), ("Pane", 8), ("Status", 14)]
         if width >= 94:
             fields.insert(2, ("Model", 23))
@@ -797,12 +812,19 @@ class Dashboard:
             info = [job.get("repo"), job.get("integrated", "")[:10],
                     count(len(notes), "finding") if isinstance(notes, list) and notes else None]
             detail = " · ".join(x for x in info if x)
-            rows.append(row + (cell(detail, remaining, pad=False) if remaining > 0 else ""))
+            priority = 0 if label in {"! Blocked", "× Failed"} else 1 if "reply" not in job else 2
+            rows.append((priority, row + (cell(detail, remaining, pad=False) if remaining > 0 else "")))
+        hidden = 0
         if live:
             available = max(1, height - len(lines) - 3)
             if len(rows) > available:
-                rows = rows[-available:]
-        lines.extend(row.rstrip() for row in rows)
+                rows.sort(key=lambda item: item[0])
+                shown_count = max(1, available - 1)
+                hidden = len(rows) - shown_count
+                rows = rows[:shown_count]
+        lines.extend(row.rstrip() for _, row in rows)
+        if hidden:
+            add(f"+{hidden} more · /agents lists all jobs", "2")
         if not current:
             add("Preparing worktrees…" if s.get("preparing") else "Waiting for the lead…", "2")
         if not compact and (not live or len(lines) + len(team.sources) + 4 <= height):
@@ -817,11 +839,19 @@ class Dashboard:
                 add(cell(repo.name, min(34, width - 31)) + "  " + base[:12] + change)
         if live:
             elapsed = int(time.monotonic() - self.started)
-            hint = "Watching  ·  Ctrl+C stops this view" if watching else "Ctrl+C pauses the supervisor"
-            if not watching and getattr(team, "waiting", False) and sys.stdin.isatty():
-                hint = "Enter to inspect or steer  ·  " + hint
+            if watching:
+                hint = "Watching  ·  Ctrl+C leaves this view" if width >= 38 else "Watching · Ctrl+C exit"
+            elif team.waiting and sys.stdin.isatty():
+                hint = "Enter  Commands & help     Ctrl+C  Pause" if width >= 42 else "Enter Help  ^C Pause"
+            else:
+                hint = "Ctrl+C pauses the supervisor" if width >= 30 else "Ctrl+C  Pause"
             lines = lines[:max(0, height - 2)]
-            add(f"{elapsed // 60:02}:{elapsed % 60:02}   {hint}", "2")
+            clock = f"{elapsed // 60:02}:{elapsed % 60:02}"
+            if len(hint) + len(clock) + 4 <= width:
+                hint = hint.ljust(width - len(clock)) + clock
+            if len(lines) < height - 2:
+                add()
+            add(hint, "1;36")
         else:
             rule("RUN FILES")
             lines.append(display_text(team.root))
@@ -2635,13 +2665,208 @@ def inspect_run(team, command, arg, ui):
     return True
 
 
-READ_COMMANDS = "/status [--plain]   /agents [JOB]   /permissions   /repos"
-CONTROL_HELP = ("/next TASK   /queue   /queue edit ID TASK   /queue move ID POSITION   /queue cancel ID"
-                "\n/steer CHANGE   /clarify DETAIL   /steering   /apply ID   /withdraw ID   /pause   /stop")
-SESSION_HELP = (READ_COMMANDS + "\n" + CONTROL_HELP +
-                "\n/history   /watch   /rename NAME   /resume [REPAIR_TOTAL]   /continue TASK   /restart   /queue run"
-                "\n/cleanup [RUN_ID] [--dry-run]   /delete [--dry-run]"
-                "\n/help   /back   /quit   ·   Type a follow-up request after verified completion.")
+# Each entry gives the syntax, outcome and an example or usage note.
+# The order here is also the order in /help all and topic search.
+HELP_TOPICS = {
+    "inspect": ("Inspect progress, agents and checks", [
+        ("/status [--plain]", "Show progress, checks and the current candidate.",
+         "Use /status --plain to see every round, commit and path."),
+        ("/agents [JOB]", "List jobs or inspect one agent's handoff.",
+         "Find a job ID with /agents, then try /agents r0-lead."),
+        ("/permissions", "Find agents waiting for approval or input.",
+         "Answer prompts in the original agent tab. This command grants no permissions."),
+        ("/repos", "List repositories and their pinned commits.",
+         "Shows the starting commits until a verified candidate exists."),
+        ("/history", "List earlier runs, branches and verified commits.",
+         "Use the eight-character run ID for /cleanup."),
+        ("/watch", "Follow the live dashboard without taking control.",
+         "Requires an interactive terminal. Ctrl+C leaves the viewer."),
+    ]),
+    "run": ("Resume, continue or hold work", [
+        ("/resume [TOTAL]", "Resume unfinished work or raise the repair limit.",
+         "/resume 5 allows five repairs in total, including those already used. "
+         "With an active supervisor, /resume opens the viewer in an interactive terminal."),
+        ("/continue TASK", "Start new work from a verified result.",
+         "Example  /continue Add CSV export. Use /next if other tasks are queued."),
+        ("/pause", "Hold new work at a checkpoint until /resume.",
+         "Agents already working may continue. Inspect their tabs with /agents."),
+        ("/stop", "Hold new work until an explicit /restart.",
+         "Existing agents may keep working. This leaves their tabs and files intact."),
+        ("/restart", "Release a stop and resume the saved run.",
+         "Use /resume for a pause. Restart does not discard progress."),
+    ]),
+    "queue": ("Schedule and reorder follow-ups", [
+        ("/next TASK", "Queue a separate task for later.",
+         "Example  /next Add export tests. An active supervisor starts it after verification."),
+        ("/queue", "Show task IDs, order and progress.",
+         "Only pending tasks can be edited, moved or cancelled."),
+        ("/queue edit ID TASK", "Replace the text of a pending task.",
+         "Use the task ID from /queue. Example  /queue edit a1b2c3d4 Add PDF export"),
+        ("/queue move ID N", "Move a pending task to position N.",
+         "Positions start at 1. Example  /queue move a1b2c3d4 1"),
+        ("/queue cancel ID", "Cancel a pending task by its queue ID.",
+         "Use /queue to find its ID. A running task cannot be cancelled here."),
+        ("/queue run", "Start an idle queue or resume its active task.",
+         "Tasks run in order. A blocker or failed verification holds the queue."),
+    ]),
+    "steer": ("Review changes to the current task", [
+        ("/steer CHANGE", "Propose a change to the current task.",
+         "Example  /steer Use UTC dates. Review the impact and confirm the revised plan before writing."),
+        ("/clarify DETAIL", "Propose a clarification for the current task.",
+         "Example  /clarify Include the end date. This also requires a new plan and verification."),
+        ("/steering", "Review proposals, IDs and decisions.",
+         "Check the affected jobs, repositories and permissions before applying a change."),
+        ("/apply ID", "Accept a steering proposal for a fresh revision.",
+         "Use the proposal ID from /steering. Earlier unverified edits stay in the old run."),
+        ("/withdraw ID", "Withdraw a proposal before it takes effect.",
+         "Use the proposal ID from /steering. The decision stays in history."),
+    ]),
+    "session": ("Rename the session, get help or leave", [
+        ("/rename NAME", "Change the session's display name.",
+         "Example  /rename Order exports. Worktree paths stay the same."),
+        ("/help [TOPIC]", "Browse topics or look up a command.",
+         "Try /help queue, /help queue move or /help all. A keyword also searches descriptions."),
+        ("/back", "Leave this prompt and return to the previous view.",
+         "While collecting a report, pressing Enter also returns to the dashboard."),
+        ("/quit", "Leave the session prompt. Alias /exit.",
+         "Does not stop agents or clean files. Use Q on the home screen to exit HerdTeam."),
+    ]),
+    "cleanup": ("Preview cleanup or move records to trash", [
+        ("/cleanup [RUN_ID] [--dry-run]", "Remove clean worktrees. Keep branches and logs.",
+         "Preview with /cleanup --dry-run. Defaults to the latest run. Confirm with the run ID "
+         "or 'abandon RUN_ID' for unfinished work. Cleanup prevents resume."),
+        ("/delete [--dry-run]", "Move a fully cleaned session to local trash.",
+         "Preview with /delete --dry-run. Clean every run first, then confirm with 'delete SESSION_ID'. "
+         "Git branches are kept."),
+    ]),
+}
+
+WAIT_COMMANDS = {"/status", "/agents", "/permissions", "/repos", "/pause", "/stop", "/next",
+                 "/queue", "/queue edit", "/queue move", "/queue cancel", "/steer", "/clarify",
+                 "/steering", "/apply", "/withdraw", "/help", "/back"}
+
+
+def help_key(syntax):
+    return re.split(r" (?=[A-Z\[])", syntax, maxsplit=1)[0]
+
+
+def terminal_style(text, code, ui):
+    if ui and "NO_COLOR" not in os.environ and terminal_ui():
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def help_rows(rows, width, ui=False):
+    """Keep complete syntax visible, with hanging descriptions on wider screens."""
+    indent = "  " if width >= 36 else ""
+    column = max(len(label) for label, _ in rows) + 3
+    stacked = width - len(indent) - column < 32
+    for label, description in rows:
+        wrapped = textwrap.fill(label, width - len(indent), break_on_hyphens=False,
+                                subsequent_indent=indent)
+        first = indent + terminal_style(wrapped, "1;36", ui)
+        if stacked:
+            yield first
+            prefix = indent + "  "
+            first = prefix
+        else:
+            first += " " * (column - len(label))
+            prefix = indent + " " * column
+        for i, line in enumerate(textwrap.wrap(description, max(12, width - len(prefix)))):
+            yield (prefix if i else first) + line
+
+
+def next_actions(team, waiting=False, ui=True):
+    if waiting:
+        return [("/agents", "Inspect the jobs in this wave."), ("/next TASK", "Queue work for later."),
+                ("/steer CHANGE", "Propose a revision to the active task.")]
+    s = team.s
+    state = run_status(team)
+    if state == "cleaned":
+        return [("/history", "Inspect retained runs and branches.")]
+    if state == "cleanup":
+        return [("/cleanup --dry-run", "Review interrupted cleanup before retrying.")]
+    if state == "blocked":
+        return [("/permissions", "Check the blocked agent's tab."), ("/agents", "Find the job and its report.")]
+    if state == "steering":
+        return [("/steering", "Review the pending change and its decision.")]
+    if state == "exhausted":
+        return [(f"/resume {max(DEFAULT_REPAIRS, s['repairs'] + 1)}", "Raise the total repair limit and resume."),
+                ("/status", "Review failed checks and the partial report.")]
+    if state == "running":
+        return [("/watch" if ui else "/status", "Check progress in the active run."),
+                ("/agents", "Inspect assignments and handoffs.")]
+    if state == "stopped":
+        return [("/restart", "Release the stop and continue saved work.")]
+    if state == "completed":
+        if pending(read_controls(team)):
+            return [("/queue", "Review queued tasks."), ("/queue run", "Start the next pending task.")]
+        return [("/continue TASK", "Start a follow-up from the verified result."),
+                ("/history", "Review earlier deliveries.")]
+    return [("/resume", "Continue from saved work."), ("/status", "Inspect progress and checks."),
+            ("/permissions", "Check for outstanding agent prompts.")]
+
+
+def show_help(team, query="", *, ui=False, waiting=False, intro=False):
+    width = min(104, max(20, shutil.get_terminal_size().columns - 1))
+    specific = query.strip().startswith("/")
+    query = " ".join(query.lower().split()).lstrip("/")
+    query = {"exit": "quit", "queue add": "next"}.get(query, query)
+    topics = {}
+    for key, (title, commands) in HELP_TOPICS.items():
+        visible = [c for c in commands if not waiting or help_key(c[0]) in WAIT_COMMANDS]
+        if visible:
+            if waiting:
+                title = {"run": "Pause or stop dispatch", "session": "Get help or return"}.get(key, title)
+            topics[key] = (title, visible)
+
+    def section(title, rows):
+        print("\n" + terminal_style(textwrap.fill(title, width), "1", ui))
+        print("\n".join(help_rows(rows, width, ui)))
+
+    def note(message):
+        print(textwrap.fill(message, width))
+
+    if not query:
+        actions = next_actions(team, waiting, ui)
+        if intro and shutil.get_terminal_size().lines < 14:
+            actions = actions[:1]
+        section("While agents work" if waiting else "Suggested actions", actions)
+        if intro:
+            print()
+            note("/help  Browse commands    /back  Return" if width >= 40 else "/help  Browse commands")
+        else:
+            section("Browse by topic", [("/help " + key, title) for key, (title, _) in topics.items()])
+            print()
+            note("Try /help resume for an example or /help all for the full list." if not waiting else
+                 "Try /help agents or /help all. Only commands available during a wait are shown.")
+    elif (query in topics and not specific) or query == "all":
+        for key, (title, commands) in topics.items():
+            if query == key or query == "all":
+                section(key.upper() + "  ·  " + title, [(syn, desc) for syn, desc, _ in commands])
+        if query != "all":
+            print()
+            example = {"queue": "/queue move", "steer": "/steer"}.get(query, help_key(topics[query][1][0][0]))
+            if query == "cleanup":
+                note("Use --dry-run to preview. Both actions require typed confirmation and keep branches.")
+            note(f"Type /help {example} for details and usage notes.")
+    else:
+        entries = [c for _, commands in topics.values() for c in commands]
+        exact = [c for c in entries if help_key(c[0]) == "/" + query]
+        if exact:
+            syntax, desc, example = exact[0]
+            section("Command", [(syntax, desc)])
+            print()
+            note(example)
+        else:
+            hits = [(syn, desc) for syn, desc, _ in entries if query in (syn + " " + desc).lower()]
+            if hits:
+                section("Matching commands", hits)
+            else:
+                note("No matching command here. Use /help to browse the available topics.")
+    if waiting:
+        note("Agents can keep working. Press Enter at the supervisor prompt to return.")
+    print()
 
 
 def control_command(team, cmd, arg):
@@ -2663,7 +2888,7 @@ def control_command(team, cmd, arg):
 def inspect_waiting(team):
     """Accept controls without sharing a provider approval prompt."""
     team.ui.leave()
-    print(READ_COMMANDS + "\n" + CONTROL_HELP + "\nAgents can continue working. Press Enter to return.")
+    show_help(team, ui=True, waiting=True, intro=True)
     # The operator can type a command directly or press Enter to see the choices.
     line = input().strip()
     while True:
@@ -2672,7 +2897,9 @@ def inspect_waiting(team):
             try:
                 if cmd == "/back":
                     return
-                if control_command(team, cmd, arg.strip()):
+                if cmd in {"/help", "?"}:
+                    show_help(team, arg, ui=True, waiting=True)
+                elif control_command(team, cmd, arg.strip()):
                     if cmd in {"/pause", "/stop", "/steer", "/clarify", "/apply"}:
                         return
                 elif not inspect_run(existing(team.s["id"]), cmd, arg.strip(), True):
@@ -2686,25 +2913,32 @@ def inspect_waiting(team):
 
 def session_console(identifier, ui):
     session = Session(identifier)
-    print(f"\nHerdTeam  /  {session.name}  /  {session.id}")
-    if ui:
-        try:
-            inspect_run(session.latest, "/status", "", True)
-        except (Stop, OSError) as error:
-            print("Check the session before continuing.", display_text(error))
-    print(SESSION_HELP)
+    team = session.latest
+    width = max(20, shutil.get_terminal_size().columns - 1)
+    print("\n" + terminal_style(cell(f"HerdTeam  /  {session.name}", width, pad=False), "1;36", ui))
+    print(textwrap.fill(f"Session {session.id}  ·  {run_status(team)}", width))
+    runs, repos = len(session.ids), len(team.sources)
+    print(textwrap.fill(f"{runs} run{'s' if runs != 1 else ''}  ·  {repos} repo{'s' if repos != 1 else ''}"
+                        f"  ·  {len(pending(read_controls(team)))} queued", width))
+    show_help(team, ui=ui, intro=True)
     while True:
         session = Session(session.id)
         team = session.latest
         rid = team.s["id"]
         try:
-            line = input(f"{session.name} · {rid} · {run_status(team)} > ").strip()
+            suffix = f" · {rid} · {run_status(team)} > "
+            space = shutil.get_terminal_size().columns - len(suffix) - 16
+            prompt = cell(session.name, space, pad=False) + suffix if space >= 6 else f"{rid} > "
+            line = input(prompt).strip()
             if not line:
                 continue
             cmd, _, arg = line.partition(" ")
             arg = arg.strip()
             if cmd in {"/quit", "/back", "/exit"}:
                 return
+            if cmd in {"/help", "?"}:
+                show_help(team, arg, ui=ui)
+                continue
             if inspect_run(team, cmd, arg, ui):
                 continue
             if cmd == "/queue" and arg == "run":
@@ -2738,9 +2972,7 @@ def session_console(identifier, ui):
                 require(team.s.get("candidate"), "Use /steer to change active work or /next for a follow-up.")
                 resume_session(session.id, ui, prompt=arg if cmd == "/continue" else line, expected=rid)
             else:
-                if cmd != "/help":
-                    print("Unknown command. No work dispatched.")
-                print(SESSION_HELP)
+                print("Unknown command. No work dispatched. Use /help to browse commands.")
         except EOFError:
             return
         except KeyboardInterrupt:
@@ -2764,32 +2996,96 @@ def home_key():
         termios.tcsetattr(fd, termios.TCSANOW, old)
 
 
+HOME_KEYS = {
+    "Navigate": [
+        ("↑ ↓  or  J K", "Select a session."),
+        ("Enter", "Open the session prompt for the selected row."),
+        ("/", "Search names, projects and IDs. Clear with empty input."),
+        ("F", "Filter by session status."),
+        ("L", "Switch between this project and all projects."),
+        ("Q  or  Esc", "Leave the session manager."),
+    ],
+    "Work": [
+        ("N", "Start a new task in the current directory."),
+        ("R", "Resume the selected session."),
+        ("C", "Continue a verified session with a new task."),
+        ("T", "Review pending and completed tasks."),
+        ("H", "Inspect run history and verified commits."),
+        ("W", "Watch the dashboard without taking control."),
+        ("A", "Rename the selected session."),
+    ],
+    "Cleanup": [
+        ("X", "Choose a run to clean. Review the worktrees before confirming."),
+        ("D", "Move a fully cleaned session to trash after confirmation."),
+    ],
+}
+
+
+def home_frame(rows, selected, query, state, local, columns, height):
+    width = max(1, columns - 1)
+    if height < 7 or width < 24:
+        return cell("Q Quit · Expand terminal", width, pad=False)
+    header = f"HerdTeam  /  Sessions ({len(rows)})"
+    filters = [state or "All states", "Here" if local else "All projects"]
+    if query:
+        filters.insert(0, f"Search: {query}")
+    lines = [header, "  ·  ".join(filters)]
+    if height >= 12:
+        lines.append("")
+    wide = width >= 71
+    name_width = width - (49 if wide else 25)
+
+    def row_text(marker, rid, status, name, runs, repos, queued):
+        prefix = f"{marker}  {rid:<8}  {status:<10}  "
+        if name_width < 5:
+            return f"{marker} {rid}  {status}"
+        if wide:
+            return prefix + cell(name, name_width) + f" {runs:>6} {repos:>6} {queued:>8}"
+        return prefix + name
+
+    heading = "SESSION / PROJECT" if name_width >= 17 else "NAME"
+    lines.append(row_text(" ", "ID", "STATE", heading, "RUNS", "REPOS", "QUEUED"))
+    if width >= 67:
+        footer = ["↑↓ Select    Enter Open    / Search    F Filter    ? Keys    Q Quit"]
+    elif width >= 40:
+        footer = ["Enter Open   / Search   ? Keys   Q Quit"]
+    else:
+        footer = ["Enter Open  ? Keys  Q"]
+    if height >= 12:
+        footer.insert(0, "")
+    if width >= 71 and height >= 14:
+        footer += ["N New        R Resume      C Continue  T Tasks     A Rename"]
+    page = max(1, height - len(lines) - len(footer) - 1)
+    first = selected // page * page
+    for pos, row in enumerate(rows[first:first+page], first):
+        name = row["name"]
+        project = Path(row["project"]).name
+        if project and project != name:
+            name += " / " + project
+        lines.append(row_text("›" if selected == pos else " ", row["id"], row["status"],
+                              name, row["runs"], row["repositories"], row["queued"]))
+    if not rows:
+        lines.append("No matches. N starts a task here.")
+    lines += footer
+    frame = []
+    for index, line in enumerate(lines):
+        text = cell(line, width, pad=False)
+        if line.startswith("›"):
+            text = terminal_style(text, "1;36", True)
+        elif index == 0:
+            text = terminal_style(text, "1", True)
+        frame.append(text)
+    return "\n".join(frame)
+
+
 def home():
     query, selected, state, local = "", 0, None, False
     while True:
         rows = session_rows(query, state, local, include_cleaned=True)
         selected = min(max(0, selected), max(0, len(rows) - 1))
-        width, height = shutil.get_terminal_size()
-        page = max(1, height - 8)
-        first = selected // page * page
-        lines = [f"HerdTeam   /   Sessions ({len(rows)})   ·   {state or 'all'}   ·   "
-                 f"{'here' if local else 'all projects'}   ·   {display_text(query)}",
-                 "", "   SESSION   STATUS       RUNS   REPOS   QUEUED   NAME / PROJECT"]
-        for pos, row in enumerate(rows[first:first+page], first):
-            name = row["name"]
-            project = Path(row["project"]).name
-            if project and project != name:
-                name += " / " + display_text(project)
-            lines.append(f"{'›' if selected == pos else ' '}  {row['id']}  {row['status']:11}  "
-                         f"{row['runs']:4}   {row['repositories']:5}   {row['queued']:6}   {name}")
-        if not rows:
-            lines.append("No matches. Press N to start a run here.")
-        lines += ["", "↑↓ Select   Enter Open   / Search   F Filter   L Here   N New",
-                  "R Resume   C Continue   H History   W Watch   A Rename   Q Quit",
-                  "X Clean run   D Delete session   T Tasks"]
+        frame = home_frame(rows, selected, query, state, local, *shutil.get_terminal_size())
         try:
-            sys.stdout.write("\033[?1049h\033[H\033[2J" +
-                             "\n".join(cell(line, width - 1, pad=False) for line in lines))
+            sys.stdout.write("\033[?1049h\033[H\033[2J" + frame)
             sys.stdout.flush()
             key = home_key()
         finally:
@@ -2801,7 +3097,13 @@ def home():
             selected += 1 if key == "j" else -1
             continue
         try:
-            if key == "/":
+            if key == "?":
+                width = max(24, shutil.get_terminal_size().columns - 1)
+                for title, rows in HOME_KEYS.items():
+                    print("\n" + terminal_style(title, "1", True))
+                    print("\n".join(help_rows(rows, width, True)))
+                input("\nEnter to return ")
+            elif key == "/":
                 query, selected = input("Search sessions (empty clears) > ").strip(), 0
             elif key == "f":
                 value = input("Filter · " + ", ".join(STATES) + " (empty clears) > ").strip().lower()

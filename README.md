@@ -107,6 +107,8 @@ One lead plans the work. Each writer edits one repository. QA and reviewers see 
 
 Type `herdteam` in an interactive terminal to open the session manager. Use the arrow keys and Enter to open a session, `/` to search, `F` to filter by status, `L` to limit results to this project and `Q` to quit. With redirected output the same command prints the session list.
 
+Press **?** on the home screen for the keyboard reference. Open a session to see suggested actions for its current state. Use `/help` for topics, `/help queue` for queue commands or `/help queue move` for an example. See the [supervisor help guide](docs/Herdr-Team-Guide.md#find-a-supervisor-command).
+
 ```sh
 herdteam run --name "Order API" "Add a CSV export"
 herdteam list --here
