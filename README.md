@@ -103,6 +103,22 @@ A plain folder selects its visible direct Git children. Inside a Git checkout, t
 
 One lead plans the work. Each writer edits one repository. QA and reviewers see the integrated checkouts side by side. Use `herdteam status RUN_ID` for the candidate commits and local drafts. See [workspace selection and delivery](docs/Herdr-Team-Guide.md#multi-repository-workspaces) for issue routing, paths and cleanup.
 
+### Find a session or add another feature
+
+Type `herdteam` in an interactive terminal to open the session manager. Use the arrow keys and Enter to open a session, `/` to search, `F` to filter by status, `L` to limit results to this project and `Q` to quit. With redirected output the same command prints the session list.
+
+```sh
+herdteam run --name "Order API" "Add a CSV export"
+herdteam list --here
+herdteam open SESSION_ID
+herdteam history SESSION_ID
+herdteam continue SESSION_ID "Support an optional date range"
+```
+
+Replace `SESSION_ID` with the first run's eight-character ID. Older runs work without migration. Enter a new task in the session prompt after a successful delivery. Each follow-up gets a separate branch per repository, fresh tabs, a new repair budget and its own verification. It starts from the last verified commits, even if the source branches have moved.
+
+During a report wait, press Enter to inspect the run. Use `/agents`, `/permissions` or `/status` and press Enter at the inspection prompt to return. Resolve permissions in the provider's own tab. You can also run `herdteam open SESSION_ID` in another terminal. See [session management](docs/Herdr-Team-Guide.md#manage-a-session) for all commands and recovery rules.
+
 ### Follow a run
 
 In an interactive terminal, `run`, `demo` and `resume` display a live dashboard. The top row shows the run ID and any action you need to take. Follow the workflow from planning through draft delivery, check each agent's pane and verdict, and see which repositories changed.
