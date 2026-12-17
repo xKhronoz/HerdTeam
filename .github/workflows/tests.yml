@@ -1,6 +1,15 @@
 name: HerdTeam tests
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - herdteam
+      - team.json
+      - install.sh
+      - tests/**
+      - skills/**
+      - .github/workflows/tests.yml
   push:
     branches: [main]
     paths:

@@ -9,11 +9,14 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import secrets
 import shutil
 import subprocess
 import sys
+import termios
 import time
+import tty
 import unicodedata
 from urllib.parse import quote
 import urllib.request
@@ -807,6 +810,8 @@ class Dashboard:
         if live:
             elapsed = int(time.monotonic() - self.started)
             hint = "Watching  ·  Ctrl+C stops this view" if watching else "Ctrl+C pauses the supervisor"
+            if not watching and getattr(team, "waiting", False) and sys.stdin.isatty():
+                hint = "Enter to inspect  ·  " + hint
             lines = lines[:max(0, height - 2)]
             add(f"{elapsed // 60:02}:{elapsed % 60:02}   {hint}", "2")
         else:
@@ -841,6 +846,7 @@ class Dashboard:
 class Team:
     def __init__(self, folder):
         self.ui = None
+        self.waiting = False
         self.root = Path(folder)
         self.state = self.root / "run.json"
         # The checkpoint includes validated reports from all previous rounds.
@@ -983,6 +989,11 @@ class Team:
                                                                "summary": "factual summary", **schema})
         if role in WRITERS:
             brief["commit_skill"] = COMMIT_SKILL.read_text()
+        if role == "lead" and self.s.get("parent_run"):
+            brief["previous_run"] = dict(id=self.s["parent_run"], verified=self.s["base"],
+                                         plan=self.s.get("previous_plan", {}))
+            brief["instructions"] += (" This is a new request on a verified baseline. Treat previous_run as "
+                                      "historical context only. Preserve existing behavior unless asked to change it.")
         if shared:
             brief["repositories"] = self.repositories
         save(brief_path, brief)
@@ -1156,6 +1167,7 @@ class Team:
         if job["phase"] != "sent" and not path.exists():
             raise Stop(f"Unconfirmed delivery to {job['name']}. Inspect that tab. If absent there, paste this once:\n{self.prompt(job)}")
         limit = time.monotonic() + 60 * self.s["minutes"]
+        self.waiting = True
         self.note(f"  Waiting for {job['name']}. Handle any questions in its tab.")
         next_check, previous = 0, set()
         while not path.exists():
@@ -1163,6 +1175,10 @@ class Team:
                 raise Stop(f"No report yet from {job['name']}. Check its tab. The task was not resent.")
             if time.monotonic() >= next_check:
                 alerts = set(self.diagnostics())
+                blocked = any("blocked" in alert.casefold() for alert in alerts)
+                if blocked != self.s.get("agent_blocked", False):
+                    self.s["agent_blocked"] = blocked
+                    self.checkpoint()
                 if self.ui:
                     self.ui.alerts = sorted(alerts)
                 else:
@@ -1171,7 +1187,16 @@ class Team:
                 previous, next_check = alerts, time.monotonic() + 10
             if self.ui:
                 self.ui.refresh()
-            time.sleep(2)
+            if self.ui and sys.stdin.isatty():
+                if select.select([sys.stdin], [], [], 2)[0]:
+                    start_inspection = time.monotonic()
+                    inspect_waiting(self)
+                    limit += time.monotonic() - start_inspection
+                    next_check = 0
+            else:
+                time.sleep(2)
+        self.waiting = False
+        self.s.pop("agent_blocked", None)
         if self.ui:
             self.ui.alerts = []
             self.ui.event = f"Checking the report from {job['name']}"
@@ -1596,17 +1621,22 @@ def make_demo():
             "one parallel wave. Run python3 -B -m unittest -v. No dependencies or other changes.")
 
 
-def launch(args):
-    runtime, workspace = inside()
+def check_runtime(runtime, auto):
     for name in ["codex", "agy", "git"]:
         require(shutil.which(name), f"Missing {name}")
-    demo = args.cmd == "demo"
-    auto = getattr(args, "auto", demo)
     if runtime == "gui":
         for cli, option in (("codex", "--no-daemon"), ("agy", "--prompt-interactive")):
             require(option in cli_options(cli), f"Herdr desktop requires {cli} {option}. Update {cli}.")
     if auto:
         check_auto_support()
+
+
+def launch(args):
+    runtime, workspace = inside()
+    demo = args.cmd == "demo"
+    auto = getattr(args, "auto", demo)
+    check_runtime(runtime, auto)
+    name = session_name(args.name) if getattr(args, "name", None) is not None else None
     if demo:
         args.prompt = make_demo()
     roots = discover_repos(Path.cwd(), getattr(args, "repo", None))
@@ -1649,7 +1679,7 @@ def launch(args):
     folder = STATE / run_id
     branch = "feat/herdr-" + run_id
     folder.mkdir(parents=True)
-    state = dict(id=run_id, repo=str(repo), runtime=runtime, workspace=workspace, preparing=True,
+    state = dict(id=run_id, session_id=run_id, repo=str(repo), runtime=runtime, workspace=workspace, preparing=True,
                  base=base, request=task, issue=args.issue, branch=branch, roles=roles, jobs={}, manual=args.approve,
                  auto=auto, demo=demo, approved=[], minutes=args.minutes, parallel=args.parallel,
                  repairs=args.repairs, security=args.security)
@@ -1658,16 +1688,235 @@ def launch(args):
     save(folder / "run.json", state)
     team = Team(folder)
     try:
-        team.prepare_candidates()
+        with supervisor_lock(folder):
+            session = Session(run_id)
+            session.name = name or session.name
+            session.save()
+            team.prepare_candidates()
     except (Stop, OSError, KeyboardInterrupt, subprocess.TimeoutExpired):
         print(f"Setup paused. Inspect {folder}, then resume or clean up run {run_id}.", file=sys.stderr)
         raise
     return team
 
 
+def valid_id(value):
+    return isinstance(value, str) and re.fullmatch("[a-f0-9]{8}", value) is not None
+
+
 def existing(run_id):
-    require(re.fullmatch("[a-f0-9]{8}", run_id), "Invalid run ID")
-    return Team(STATE / run_id)
+    require(valid_id(run_id), "Invalid run ID")
+    folder = STATE / run_id
+    require(folder.is_dir() and not folder.is_symlink(), f"Missing or unsafe run directory {run_id}")
+    team = Team(folder)
+    require(team.s["id"] == run_id, "Run ID does not match its directory")
+    return team
+
+
+@contextlib.contextmanager
+def supervisor_lock(root):
+    # Reuse the original run lock so an older supervisor cannot race this one.
+    path = root / "supervisor.lock"
+    require(not path.is_symlink(), "Unsafe supervisor lock")
+    with path.open("r" if path.exists() else "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop(f"The supervisor is active. Inspect with herdteam open {root.name}.")
+        yield
+
+
+def running(root):
+    path = root / "supervisor.lock"
+    if not path.is_file() or path.is_symlink():
+        return False
+    with path.open("r") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def run_status(team):
+    s = team.s
+    if s.get("cleaned"):
+        return "cleaned"
+    if s.get("cleanup_started"):
+        return "cleanup"
+    if s.get("candidate"):
+        return "completed"
+    if repair_state(s)[2]:
+        return "exhausted"
+    for job in s["jobs"].values():
+        if "reply" not in job:
+            path = Path(job["result"])
+            if path.is_file() and read(path).get("status") == "BLOCKED":
+                return "blocked"
+    if running(team.root):
+        return "blocked" if s.get("agent_blocked") else "running"
+    return "preparing" if s.get("preparing") else "paused"
+
+
+def session_name(value):
+    require(isinstance(value, str) and value.strip() and value.isprintable() and len(value) <= 80,
+            "Use a printable session name of 1–80 characters.")
+    return value.strip()
+
+
+class Session:
+    """A session is anchored in its first run. Old runs need no on-disk migration."""
+
+    def __init__(self, identifier):
+        selected = existing(identifier)
+        self.id = selected.s.get("session_id", identifier)
+        self.first = selected if self.id == identifier else existing(self.id)
+        require(self.first.s.get("session_id", self.id) == self.id, "Invalid session root")
+        self.path = self.first.root / "session.json"
+        if self.path.exists() or self.path.is_symlink():
+            record = read(self.path)
+            require(record.get("version") == 1 and record.get("id") == self.id, "Unknown session metadata")
+            self.name = session_name(record["name"])
+            self.ids = record["runs"]
+            require(isinstance(self.ids, list) and self.ids and self.ids[0] == self.id
+                    and all(map(valid_id, self.ids)) and len(set(self.ids)) == len(self.ids),
+                    "Invalid session history")
+        else:
+            self.name = display_text(self.first.repo.name).strip()[:80] or self.id
+            self.ids = [self.id]
+        require(identifier in self.ids, "Run is not registered in its session")
+        self.latest = self.at(len(self.ids) - 1)
+
+    def at(self, index):
+        if index == 0:
+            return self.first
+        child = existing(self.ids[index])
+        require(child.s.get("session_id") == self.id and child.s.get("parent_run") == self.ids[index-1]
+                and child.sources == self.first.sources, "Run does not match session history")
+        return child
+
+    def save(self):
+        save(self.path, dict(version=1, id=self.id, name=self.name, runs=self.ids))
+
+    def history(self):
+        for i in range(len(self.ids)):
+            team = self.at(i)
+            s = team.s
+            prompt = s["request"].get("prompt") or (f"Issue #{s['issue']}" if s.get("issue") else "Lead discussion")
+            print(f"{i+1:>3}  {s['id']}  {run_status(team):11}  {display_text(prompt)}")
+            if s.get("candidate"):
+                for name, repo in team.sources.items():
+                    print(f"     {display_text(repo.name)}  {revision(s['candidate'], name)}")
+            print(f"     {display_text(s['branch'])}  ·  {display_text(team.root)}")
+
+    def follow_up(self, prompt, repairs):
+        """Called with both the session and latest run locked."""
+        parent = self.latest
+        s = parent.s
+        require(nonempty(prompt), "Provide a follow-up request.")
+        require(s.get("candidate") and not s.get("cleaned") and not s.get("cleanup_started"),
+                "Continue requires a completed, retained run. Resume any unfinished work first.")
+        runtime, workspace = inside()
+        check_runtime(runtime, s.get("auto", False))
+        # Reuse pinned commits, never today's source HEAD or an agent's working tree.
+        for name, path in parent.paths(parent.tree).items():
+            parent.verify_tree(path, name, candidate=True)
+            require(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir") ==
+                    git(parent.sources[name], "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                    f"Source repository changed for {path}")
+        clean(parent.tree, s["candidate"])
+        rid = secrets.token_hex(4)
+        root = STATE / rid
+        request = {"prompt": prompt.strip()}
+        if "forge" in s["request"]:
+            request["forge"] = s["request"]["forge"]
+        config = {key: s[key] for key in ("repo", "repositories", "roles", "manual", "auto", "demo",
+                                          "minutes", "parallel", "security") if key in s}
+        state = dict(config, id=rid, session_id=self.id, parent_run=s["id"], request=request,
+                     issue=None, runtime=runtime, workspace=workspace, preparing=True, base=s["candidate"],
+                     jobs={}, approved=[], branch="feat/herdr-" + rid,
+                     repairs=DEFAULT_REPAIRS if repairs is None else repairs)
+        previous = [j["reply"] for j in s["jobs"].values() if j["role"] == "lead" and "reply" in j]
+        if previous:
+            plan = previous[-1]
+            state["previous_plan"] = {k: plan[k] for k in ("goal", "contract", "acceptance", "checks") if k in plan}
+        root.mkdir()
+        save(root / "run.json", state)
+        # Register before creating any Git objects. Interrupted setup resumes this same run.
+        self.ids.append(rid)
+        self.save()
+        return existing(rid)
+
+
+@contextlib.contextmanager
+def locked_session(identifier):
+    before = Session(identifier)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(supervisor_lock(before.first.root))
+        session = Session(identifier)
+        require(session.id == before.id and session.ids == before.ids, "Session advanced. Inspect history and retry.")
+        if session.latest is not session.first:
+            stack.enter_context(supervisor_lock(session.latest.root))
+            session.latest = session.at(len(session.ids) - 1)
+        yield session
+
+
+def rename_session(identifier, name):
+    with locked_session(identifier) as session:
+        session.name = session_name(name)
+        session.save()
+        print(f"{session.id}  {session.name}")
+
+
+STATES = ("running", "preparing", "paused", "blocked", "exhausted", "completed", "cleanup", "cleaned", "unreadable")
+
+
+def session_rows(query="", state=None, here=False, include_cleaned=False, active=False):
+    if not STATE.is_dir():
+        return []
+    rows = []
+    for folder in STATE.iterdir():
+        if not valid_id(folder.name):
+            continue
+        try:
+            session = Session(folder.name)
+            if session.id != folder.name:
+                continue
+            team = session.latest
+            status_name = run_status(team)
+            if active and not running(team.root):
+                continue
+            if here and not Path.cwd().is_relative_to(team.repo):
+                continue
+            updated = max(team.state.stat().st_mtime, session.path.stat().st_mtime if session.path.exists() else 0)
+            row = dict(id=session.id, name=session.name, project=str(team.repo), runs=len(session.ids),
+                       latest=team.s["id"], repositories=len(team.sources), status=status_name,
+                       updated=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(updated)))
+        except (Stop, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+            if here or active:
+                continue
+            row = dict(id=folder.name, name="Unreadable record", project="", runs=0, latest="",
+                       repositories=0, status="unreadable", updated="")
+        if state and row["status"] != state:
+            continue
+        if not state and not include_cleaned and row["status"] == "cleaned":
+            continue
+        if query.casefold() in " ".join(row[k] for k in ("id", "name", "project", "latest")).casefold():
+            rows.append(row)
+    return sorted(rows, key=lambda row: (row["updated"], row["id"]), reverse=True)
+
+
+def list_sessions(args):
+    rows = session_rows(args.search, args.status, args.here, args.all, args.active)
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False))
+        return
+    print("SESSION   STATUS       RUNS  REPOS  UPDATED (UTC)      NAME  /  PROJECT")
+    for r in rows:
+        date = r["updated"][:16].replace("T", " ")
+        print(f"{r['id']}  {r['status']:11}  {r['runs']:>4}  {r['repositories']:>5}  {date:16}   "
+              f"{r['name']}  ·  {display_text(r['project'])}")
+    if not rows:
+        print("No matching sessions. Start one with herdteam run.")
 
 
 def status(team):
@@ -1883,10 +2132,289 @@ def show_approvals(state):
     print(f"Agent approvals: {provider} · Supervisor: {stages}", flush=True)
 
 
-def main():
+def execute_run(team, ui, repairs=None):
+    if ui:
+        team.ui = Dashboard(team)
+    try:
+        if not ui:
+            show_approvals(team.s)
+        team.execute(repairs=repairs)
+    except RepairLimit:
+        if team.ui:
+            team.ui.snapshot()
+        raise
+    except (Exception, KeyboardInterrupt):
+        if team.ui:
+            team.ui.snapshot(paused=True)
+        print(f"Paused. Agents may still be running. Inspect their tabs, then use herdteam resume {team.s['id']}.",
+              file=sys.stderr)
+        raise
+    finally:
+        if team.ui:
+            team.ui.leave()
+
+
+def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None):
+    with locked_session(identifier) as session:
+        team = session.latest
+        require(identifier in {session.id, team.s["id"]}, "Historical run. Open the session to see its latest run.")
+        require(expected is None or expected == team.s["id"], "Session advanced. Check /history before retrying.")
+        require(not team.s.get("cleanup_started"), f"Cleanup was interrupted. Retry herdteam cleanup {team.s['id']}.")
+        if prompt is not None:
+            child = session.follow_up(prompt, repairs)
+            print(f"Session {session.id}  ·  run {len(session.ids)}  ·  {child.s['id']}", flush=True)
+            with supervisor_lock(child.root):
+                execute_run(child, ui)
+        elif team.s.get("cleaned"):
+            print("Cleaned. Retained branch", team.s["branch"], "and reports", team.root)
+        elif team.s.get("candidate"):
+            if ui:
+                team.ui = Dashboard(team)
+            status(team)
+        else:
+            execute_run(team, ui, repairs)
+
+
+def show_agents(team, key=""):
+    jobs = team.s["jobs"]
+    if not jobs:
+        print("No agent assignments yet.")
+        return
+    if key:
+        require(key in jobs, "Use a job ID from /agents.")
+    for job_id, job in jobs.items():
+        if key and job_id != key:
+            continue
+        spec = team.roles[job["role"]]
+        verdict = job.get("reply", {}).get("status", job["phase"])
+        print(display_text(f"{job_id:20} {job['name']}  {spec['kind']}  {job.get('pane','—')}  {verdict}"))
+        if key:
+            print("Model    ", display_text(spec.get("selected") or "default"))
+            print("Checkout ", display_text(job["tree"]))
+            print("Brief    ", display_text(job["brief"]))
+            print("Result   ", display_text(job["result"]))
+            if "reply" in job:
+                print("Summary  ", display_text(job["reply"]["summary"]))
+    for alert in team.diagnostics():
+        print(display_text(alert))
+
+
+def show_permissions(team):
+    show_approvals(team.s)
+    alerts = list(team.diagnostics())
+    for alert in alerts:
+        print(display_text(alert))
+    if not alerts:
+        print("No blocked agents reported. Handle provider prompts in their original tabs.")
+
+
+def inspect_run(team, command, arg, ui):
+    if command == "/agents":
+        show_agents(team, arg)
+    elif command == "/permissions":
+        show_permissions(team)
+    elif command == "/repos":
+        for name, path in team.sources.items():
+            print(display_text(f"{path}  {revision(team.s.get('candidate', team.s['base']), name)}"))
+    elif command == "/status":
+        if team.s.get("cleaned"):
+            print("Cleaned. Reports retained in", team.root)
+        else:
+            team.ui = Dashboard(team) if ui and arg != "--plain" else None
+            status(team)
+    else:
+        return False
+    return True
+
+
+READ_COMMANDS = "/status [--plain]   /agents [JOB]   /permissions   /repos"
+SESSION_HELP = (READ_COMMANDS + "\n/history   /watch   /rename NAME   /resume [REPAIR_TOTAL]   /continue TASK"
+                "\n/help   /back   /quit   ·   Type a follow-up request after verified completion.")
+
+
+def inspect_waiting(team):
+    """Inspect a checkpoint without redirecting work or sharing an approval prompt."""
+    team.ui.leave()
+    print(READ_COMMANDS + "\nAgents can continue working. Press Enter to return to the dashboard.")
+    # The operator can type a command directly or press Enter to see the choices.
+    line = input().strip()
+    while True:
+        if line:
+            cmd, _, arg = line.partition(" ")
+            try:
+                if cmd == "/back":
+                    return
+                if not inspect_run(existing(team.s["id"]), cmd, arg.strip(), True):
+                    print("Inspection only. " + READ_COMMANDS)
+            except (Stop, OSError, ValueError, KeyError) as error:
+                print(display_text(error))
+        line = input("Inspect > ").strip()
+        if not line:
+            return
+
+
+def session_console(identifier, ui):
+    session = Session(identifier)
+    print(f"\nHerdTeam  /  {session.name}  /  {session.id}")
+    if ui:
+        try:
+            inspect_run(session.latest, "/status", "", True)
+        except (Stop, OSError) as error:
+            print("Check the session before continuing.", display_text(error))
+    print(SESSION_HELP)
+    while True:
+        session = Session(session.id)
+        team = session.latest
+        rid = team.s["id"]
+        try:
+            line = input(f"{session.name} · {rid} · {run_status(team)} > ").strip()
+            if not line:
+                continue
+            cmd, _, arg = line.partition(" ")
+            arg = arg.strip()
+            if cmd in {"/quit", "/back", "/exit"}:
+                return
+            if inspect_run(team, cmd, arg, ui):
+                continue
+            if cmd == "/history":
+                session.history()
+            elif cmd == "/rename":
+                rename_session(session.id, arg)
+            elif cmd == "/watch":
+                require(ui and not team.s.get("cleaned"), "Watch requires a retained run and an interactive terminal.")
+                team.ui = Dashboard(team)
+                watch(team)
+            elif cmd == "/resume":
+                if run_status(team) == "running" and ui and not arg:
+                    team.ui = Dashboard(team)
+                    watch(team)
+                else:
+                    resume_session(session.id, ui, repair_limit(arg) if arg else None, expected=rid)
+            elif cmd == "/continue" or not line.startswith("/"):
+                resume_session(session.id, ui, prompt=arg if cmd == "/continue" else line, expected=rid)
+            else:
+                if cmd != "/help":
+                    print("Unknown command. No work dispatched.")
+                print(SESSION_HELP)
+        except EOFError:
+            return
+        except KeyboardInterrupt:
+            print("\nReturned to session. Use /back to leave.")
+        except (Stop, OSError, ValueError, subprocess.TimeoutExpired, argparse.ArgumentTypeError) as error:
+            print("HerdTeam ·", display_text(error))
+
+
+def home_key():
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        # Keep keys that arrived just after drawing the menu.
+        tty.setcbreak(fd, termios.TCSANOW)
+        key = os.read(fd, 1)
+        if key == b"\x1b" and select.select([fd], [], [], .1)[0]:
+            if os.read(fd, 1) in (b"[", b"O") and select.select([fd], [], [], .1)[0]:
+                return {b"A": "k", b"B": "j"}.get(os.read(fd, 1), "")
+        return key.decode("ascii", "ignore").lower()
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, old)
+
+
+def home():
+    query, selected, state, local = "", 0, None, False
+    while True:
+        rows = session_rows(query, state, local, include_cleaned=True)
+        selected = min(max(0, selected), max(0, len(rows) - 1))
+        width, height = shutil.get_terminal_size()
+        page = max(1, height - 8)
+        first = selected // page * page
+        lines = [f"HerdTeam   /   Sessions ({len(rows)})   ·   {state or 'all'}   ·   "
+                 f"{'here' if local else 'all projects'}   ·   {display_text(query)}",
+                 "", "   SESSION   STATUS       RUNS   REPOS   NAME / PROJECT"]
+        for pos, row in enumerate(rows[first:first+page], first):
+            name = row["name"]
+            project = Path(row["project"]).name
+            if project and project != name:
+                name += " / " + display_text(project)
+            lines.append(f"{'›' if selected == pos else ' '}  {row['id']}  {row['status']:11}  "
+                         f"{row['runs']:4}   {row['repositories']:5}   {name}")
+        if not rows:
+            lines.append("No matches. Press N to start a run here.")
+        lines += ["", "↑↓ Select   Enter Open   / Search   F Filter   L Here   N New",
+                  "R Resume   C Continue   H History   W Watch   A Rename   Q Quit"]
+        try:
+            sys.stdout.write("\033[?1049h\033[H\033[2J" +
+                             "\n".join(cell(line, width - 1, pad=False) for line in lines))
+            sys.stdout.flush()
+            key = home_key()
+        finally:
+            sys.stdout.write("\033[?1049l")
+            sys.stdout.flush()
+        if key in ("q", "\x1b"):
+            return
+        if key in ("k", "j"):
+            selected += 1 if key == "j" else -1
+            continue
+        try:
+            if key == "/":
+                query, selected = input("Search sessions (empty clears) > ").strip(), 0
+            elif key == "f":
+                value = input("Filter · " + ", ".join(STATES) + " (empty clears) > ").strip().lower()
+                require(not value or value in STATES, "Unknown session status")
+                state, selected = value or None, 0
+            elif key == "l":
+                local, selected = not local, 0
+            elif key == "n":
+                task = input(f"New task in {Path.cwd()} > ").strip()
+                if task:
+                    main(["run", "--", task])
+            elif rows:
+                sid = rows[selected]["id"]
+                if key in ("\r", "\n"):
+                    session_console(sid, True)
+                elif key == "a":
+                    rename_session(sid, input("Session name > "))
+                elif key == "h":
+                    Session(sid).history()
+                    input("Enter to return ")
+                elif key == "w":
+                    main(["status", sid, "--watch"])
+                elif key == "r":
+                    main(["resume", sid])
+                elif key == "c":
+                    resume_session(sid, True, prompt=input("Follow-up > "), expected=rows[selected]["latest"])
+        except (Stop, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            print("HerdTeam ·", display_text(error))
+            input("Enter to return ")
+
+
+def main(argv=None):
     os.umask(0o077)
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv:
+        if terminal_ui() and sys.stdin.isatty():
+            home()
+            return
+        argv = ["list"]
     cli = argparse.ArgumentParser(description="Orchestrate Codex and Antigravity in a Herdr desktop space or TUI workspace.")
     cmds = cli.add_subparsers(dest="cmd", required=True)
+    listing = cmds.add_parser("list", aliases=["ls"], help="Find saved sessions")
+    listing.add_argument("--search", default="")
+    filters = listing.add_mutually_exclusive_group()
+    filters.add_argument("--status", choices=STATES)
+    filters.add_argument("--active", action="store_true")
+    listing.add_argument("--here", action="store_true")
+    listing.add_argument("--all", action="store_true", help="Include cleaned runs")
+    listing.add_argument("--json", action="store_true")
+    cmds.add_parser("history", help="Show ordered requests and verified commits").add_argument("id")
+    rename = cmds.add_parser("rename", help="Name a session without moving its worktrees")
+    rename.add_argument("id")
+    rename.add_argument("name")
+    console = cmds.add_parser("open", help="Open the persistent session prompt")
+    console.add_argument("id")
+    follow = cmds.add_parser("continue", help="Start the next request from a completed session")
+    follow.add_argument("id")
+    follow.add_argument("prompt")
+    follow.add_argument("--repairs", type=repair_limit, help="Repair budget for the new run")
     upgrade = cmds.add_parser("upgrade", help="Update from the original HerdTeam checkout")
     upgrade.add_argument("--local", action="store_true", help="Use the checkout without fetching")
     cmds.add_parser("uninstall", help="Remove the launcher and back up the installation")
@@ -1915,90 +2443,94 @@ def main():
     run.add_argument("--parallel", type=int, choices=range(1, 6), default=3, help="Maximum simultaneous assignments")
     run.add_argument("--minutes", type=int, default=45, help="Report wait per job before pausing")
     for action in (run, demo):
+        action.add_argument("--name", help="Session display name")
         action.add_argument("--repairs", type=repair_limit, default=DEFAULT_REPAIRS, metavar="N",
                             help=f"Total repair rounds after initial work (default {DEFAULT_REPAIRS}, 0 disables)")
     resume = cmds.add_parser("resume", allow_abbrev=False)
     resume.add_argument("id")
+    resume.add_argument("prompt", nargs="?", help="New task for a completed session")
     resume.add_argument("--repairs", type=repair_limit, metavar="N",
                         help="Raise the saved total repair limit, including rounds already used")
     inspect = cmds.add_parser("status", help="Show a run and its current verification results")
     inspect.add_argument("id")
+    inspect.add_argument("--run", help="Inspect a specific historical run ID")
     view = inspect.add_mutually_exclusive_group()
     view.add_argument("--watch", action="store_true", help="Follow a run in this terminal until Ctrl+C")
     view.add_argument("--ui", action="store_true", help="Render a dashboard snapshot even when redirected")
     view.add_argument("--plain", action="store_true", help="List all rounds, commits and paths as plain text")
-    for action in (run, demo, resume):
+    for action in (run, demo, resume, follow, console):
         action.add_argument("--plain", action="store_true", help="Print the event log instead of a live dashboard")
     remove = cmds.add_parser("cleanup", help="Remove clean worktrees, keeping the branch and run records")
     remove.add_argument("id")
     remove.add_argument("--dry-run", action="store_true", help="Inspect worktrees without removing them")
-    args = cli.parse_args()
+    args = cli.parse_args(argv)
     if args.cmd in {"upgrade", "uninstall"}:
         manage_installation(args)
         return
     if args.cmd == "doctor":
         doctor(args.lead)
         return
-    if args.cmd != "cleanup":
-        args.ui = getattr(args, "ui", False) or (not args.plain and terminal_ui())
+    if args.cmd in {"list", "ls"}:
+        list_sessions(args)
+        return
+    if args.cmd == "rename":
+        rename_session(args.id, args.name)
+        return
+    if args.cmd == "history":
+        Session(args.id).history()
+        return
+    ui = getattr(args, "ui", False) or (not getattr(args, "plain", False) and terminal_ui())
     if args.cmd in {"run", "demo"}:
         require(args.minutes > 0, "Use a positive timeout")
+        args.ui = ui
         team = launch(args)
-    else:
-        team = existing(args.id)
-    if team.s.get("cleaned"):
-        print("Cleaned. Retained branch", team.s["branch"], "and reports", team.root)
+        resume_session(team.s["id"], ui)
         return
-    if args.cmd == "status":
-        if args.ui:
+    session = Session(args.id)
+    team = session.latest if args.id == session.id else existing(args.id)
+    if args.cmd == "open":
+        session_console(session.id, ui)
+    elif args.cmd == "cleanup":
+        # Cleanup is always run-specific. Never redirect a destructive command to a child.
+        with locked_session(args.id) as locked, contextlib.ExitStack() as stack:
+            target = existing(args.id)
+            if target.s.get("cleaned"):
+                print("Already cleaned.", target.root)
+                return
+            if args.id not in {locked.id, locked.ids[-1]}:
+                stack.enter_context(supervisor_lock(target.root))
+            cleanup(target, dry_run=args.dry_run)
+    elif args.cmd == "status":
+        if args.run:
+            require(args.run in session.ids, "Run does not belong to this session.")
+            team = existing(args.run)
+        if team.s.get("cleaned"):
+            print("Cleaned. Retained branch", team.s["branch"], "and reports", team.root)
+            return
+        if ui:
             team.ui = Dashboard(team)
         if args.watch:
-            require(args.ui, "Use --watch in an interactive UTF-8 terminal.")
+            require(ui, "Use --watch in an interactive UTF-8 terminal.")
             watch(team)
-            return
-        status(team)
-        return
-    lock_path = team.root / "supervisor.lock"
-    with lock_path.open("r" if lock_path.exists() else "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Stop("The supervisor is active. Stop it in the original tab before cleanup or resume.")
-        team = Team(team.root)
-        if team.s.get("cleaned"):
-            print("Already cleaned.", team.root)
-            return
-        if args.cmd != "cleanup" and args.ui:
-            team.ui = Dashboard(team)
-        if args.cmd == "cleanup":
-            cleanup(team, dry_run=args.dry_run)
-        elif team.s.get("cleanup_started"):
-            raise Stop(f"Cleanup was interrupted. Retry herdteam cleanup {team.s['id']}.")
-        elif team.s.get("candidate"):
-            status(team)
         else:
-            try:
-                if not team.ui:
-                    show_approvals(team.s)
-                team.execute(repairs=args.repairs if args.cmd == "resume" else None)
-            except RepairLimit:
-                if team.ui:
-                    team.ui.snapshot()
-                raise
-            except (Exception, KeyboardInterrupt):
-                if team.ui:
-                    team.ui.snapshot(paused=True)
-                print(f"Paused. Agents may still be running. Inspect their tabs, then use herdteam resume {team.s['id']}.", file=sys.stderr)
-                raise
-            finally:
-                if team.ui:
-                    team.ui.leave()
+            status(team)
+    elif (args.cmd == "resume" and args.prompt is None and args.repairs is None and ui
+          and sys.stdin.isatty() and args.id in {session.id, session.ids[-1]}
+          and not session.latest.s.get("cleaned") and not session.latest.s.get("cleanup_started")
+          and (session.latest.s.get("candidate") or running(session.latest.root))):
+        if session.latest.s.get("candidate"):
+            session_console(session.id, ui)
+        else:
+            session.latest.ui = Dashboard(session.latest)
+            watch(session.latest)
+    else:
+        resume_session(args.id, ui, args.repairs, args.prompt, expected=session.ids[-1])
 
 
 if __name__ == "__main__":
     try:
         main()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         sys.exit(130)
-    except (Stop, OSError, subprocess.TimeoutExpired, ValueError, KeyError, EOFError) as error:
+    except (Stop, OSError, subprocess.TimeoutExpired, ValueError, KeyError) as error:
         sys.exit(f"herdteam: {error}")

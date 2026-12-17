@@ -59,7 +59,7 @@ class SimulatedAgents:
             self.workspace_reply(brief, tree, reply)
         elif role == "lead":
             plan = copy.deepcopy(PLAN)
-            if brief["context"]["failure"]:
+            if brief["context"]["failure"] or "previous_run" in brief:
                 plan["waves"] = [[plan["waves"][0][0]]]
             reply.update(plan)
         elif role in ht.WRITERS:
@@ -69,6 +69,8 @@ class SimulatedAgents:
                 content = "from api import greet\nassert greet('world') == 'Hello world'\n"
             elif role == "backend":
                 content = "def greet(name): return 'Hello ' + name\n"
+                if any("previous_run" in b for b in self.briefs):
+                    content += "# Additional feature\n"
                 if brief["context"]["feedback"]:
                     content += "# Corrected\n"
             elif role == "docs":
@@ -132,7 +134,7 @@ class SimulatedAgents:
             assert "repo" in brief["expected_shape"]["waves"][0][0]
             api, ui = copy.deepcopy(PLAN["waves"][0])
             api["repo"], ui["repo"] = "source", "web ui"
-            wave = [api] if brief["context"]["failure"] else [api, ui]
+            wave = [api] if brief["context"]["failure"] or "previous_run" in brief else [api, ui]
             reply.update(dict(PLAN, waves=[wave]))
         elif role == "qa":
             check = ("from pathlib import Path; from source.api import greet; "
@@ -206,6 +208,177 @@ class WorkflowFixture(unittest.TestCase):
         ht.git(ui, "remote", "add", "origin", "git@gitlab.com:local/web.git")
         (ui / "local only").write_text("keep this too")
         return ui
+
+
+class SessionTests(WorkflowFixture):
+    def test_home_accepts_keys_already_waiting_and_restores_tty(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        before = ht.termios.tcgetattr(slave)
+        os.set_blocking(slave, False)
+        with patch.object(ht.sys.stdin, "fileno", return_value=slave):
+            os.write(master, b"q")
+            self.assertEqual(ht.home_key(), "q")
+        # Darwin may set PENDIN on the switch back to canonical input.
+        flags = ht.termios.ECHO | ht.termios.ICANON | ht.termios.ISIG
+        self.assertEqual(ht.termios.tcgetattr(slave)[3] & flags, before[3] & flags)
+
+    def test_read_only_legacy_discovery_and_rename(self):
+        team = ht.launch(self.args)
+        sid = team.s["id"]
+        (team.root / "session.json").unlink()
+        team.s.pop("session_id")
+        team.checkpoint()
+        before = team.state.read_bytes()
+        self.assertEqual(ht.session_rows("SOURCE", here=True)[0]["runs"], 1)
+        self.assertFalse((team.root / "session.json").exists())
+        ht.main(["rename", sid, "New name"])
+        self.assertEqual(team.state.read_bytes(), before)
+        with patch("builtins.print") as output:
+            ht.main(["ls", "--json", "--search", "new NAME", "--status", "paused"])
+        self.assertEqual(json.loads(output.call_args.args[0])[0]["id"], sid)
+        with ht.supervisor_lock(team.root):
+            self.assertEqual(ht.session_rows(state="running")[0]["name"], "New name")
+            with self.assertRaisesRegex(ht.Stop, "supervisor is active"):
+                ht.main(["rename", sid, "Another"])
+        os.chdir(self.base)
+        self.assertEqual(ht.session_rows(here=True), [])
+        self.assertFalse(self.agents.calls)
+
+    def test_corrupt_record_isolated_and_invalid_names_rejected(self):
+        team = self.launch_cli("run", "--name", "My service", "greet")
+        bad = ht.STATE / "bad01234"
+        bad.mkdir()
+        (bad / "run.json").write_text("{")
+        self.assertEqual(len(ht.session_rows()), 2)
+        self.assertEqual(ht.session_rows(state="unreadable")[0]["id"], bad.name)
+        for name in ["", "    ", "\033[2J"]:
+            with self.assertRaises(ht.Stop):
+                ht.rename_session(team.s["id"], name)
+        self.assertEqual(ht.Session(team.s["id"]).name, "My service")
+        with self.assertRaises(ht.Stop):
+            ht.Session("../other")
+
+    def test_completed_legacy_continuation_and_recovery(self):
+        team = ht.launch(self.args)
+        team.execute()
+        sid = team.s["id"]
+        (team.root / "session.json").unlink()
+        team.s.pop("session_id")
+        team.s["approved"] = ["r0 plan"]
+        team.checkpoint()
+        prior = team.state.read_bytes(), team.draft.read_bytes()
+        ht.git(self.repo, "commit", "--allow-empty", "-m", "Advance upstream")
+        os.environ["HERDR_WORKSPACE_ID"] = "w8"
+        with patch.object(ht.Team, "prepare_candidates", side_effect=ht.Stop("setup interrupted")), \
+                self.assertRaisesRegex(ht.Stop, "interrupted"):
+            ht.main(["resume", sid, "Add a feature"])
+        session = ht.Session(sid)
+        child = session.latest
+        self.assertEqual(len(session.ids), 2)
+        self.assertTrue(child.s["preparing"])
+        self.assertEqual(child.s["workspace"], "w8")
+        self.assertEqual(child.s["approved"], [])
+        self.assertEqual(child.s["base"], team.s["candidate"])
+        self.assertEqual(child.s["repairs"], 3)
+        self.assertFalse(child.s["jobs"])
+        with self.assertRaisesRegex(ht.Stop, "completed"):
+            ht.main(["continue", sid, "Do not duplicate"])
+        ht.main(["resume", sid])
+        updated = ht.Session(sid)
+        self.assertEqual(updated.ids, session.ids)
+        self.assertNotEqual(updated.latest.s["candidate"], child.s["base"])
+        self.assertNotEqual(updated.latest.s["branch"], team.s["branch"])
+        self.assertEqual((team.state.read_bytes(), team.draft.read_bytes()), prior)
+        self.assertEqual(len(ht.session_rows()), 1)
+        self.assertEqual(ht.session_rows()[0]["status"], "completed")
+        self.assertEqual(ht.Session(child.s["id"]).id, sid)
+        with patch("builtins.print") as output:
+            ht.main(["history", sid])
+            ht.main(["status", sid, "--run", sid, "--plain"])
+        self.assertIn("Add a feature", str(output.call_args_list))
+        self.assertIn(str(team.draft), str(output.call_args_list))
+        self.assertTrue(any(b.get("previous_run", {}).get("id") == sid for b in self.agents.briefs))
+        with ht.supervisor_lock(updated.latest.root), self.assertRaisesRegex(ht.Stop, "supervisor is active"):
+            ht.main(["continue", sid, "Busy"])
+
+    def test_refuse_dirty_and_unfinished_parent(self):
+        team = ht.launch(self.args)
+        sid = team.s["id"]
+        with self.assertRaisesRegex(ht.Stop, "completed"):
+            ht.main(["continue", sid, "Another task"])
+        team.execute()
+        (team.tree / "extra").write_text("preserve")
+        with self.assertRaisesRegex(ht.Stop, "Unexpected edits"):
+            ht.main(["continue", sid, "Another task"])
+        self.assertEqual(ht.Session(sid).ids, [sid])
+
+    def test_console_inspection_does_not_dispatch(self):
+        team = ht.launch(self.args)
+        team.dispatch("r0-lead", "lead", team.s["base"], {"failure": None})
+        saved = team.state.read_bytes()
+        commands = ["/help", "/history", "/agents r0-lead", "/permissions", "/repos",
+                    "/status", "/unknown", "new task", "/back"]
+        with patch.object(ht, "herdr", return_value={"agent": dict(state="blocked", reason="permission")}) as api, \
+                patch("builtins.print") as out, patch("builtins.input", side_effect=commands), ht.supervisor_lock(team.root):
+            ht.main(["open", team.s["id"], "--plain"])
+        self.assertTrue(all(call.args[:2] == ("agent", "get") for call in api.call_args_list))
+        self.assertIn("blocked on permission", str(out.call_args_list))
+        self.assertIn("Unknown command", str(out.call_args_list))
+        self.assertEqual(team.state.read_bytes(), saved)
+
+    def test_inspect_during_wait_and_return_to_same_job(self):
+        team = ht.launch(self.args)
+        team.dispatch("r0-lead", "lead", team.s["base"], {"failure": None})
+        path = Path(team.s["jobs"]["r0-lead"]["result"])
+        result = ht.read(path)
+        path.unlink()
+        team.ui = ht.Dashboard(team)
+        instructions = iter(["", "/permissions", "/agents r0-lead", "/continue forbidden", ""])
+
+        def read_command(*args):
+            text = next(instructions)
+            if text == "/continue forbidden":
+                ht.save(path, result)
+            return text
+
+        with patch.object(ht.sys, "stdout", io.StringIO()), patch.object(ht.sys.stdin, "isatty", return_value=True), \
+                patch.object(ht.select, "select", return_value=([ht.sys.stdin], [], [])), \
+                patch.object(ht, "herdr", return_value={"agent": {"state": "idle"}}) as api, \
+                patch("builtins.print") as printed, patch("builtins.input", read_command):
+            self.assertEqual(team.collect("r0-lead"), result)
+            team.ui.leave()
+        self.assertIn("Inspection only", str(printed.call_args_list))
+        self.assertTrue(all(call.args[1] in {"get", "wait"} for call in api.call_args_list))
+        self.assertEqual(list(team.s["jobs"]), ["r0-lead"])
+
+    def test_console_follow_up_and_return_to_prompt(self):
+        team = ht.launch(self.args)
+        team.execute()
+        sid = team.s["id"]
+        with patch("builtins.input", side_effect=["Additional feature", "/history", "/quit"]), \
+                patch("builtins.print") as output:
+            ht.main(["open", sid, "--plain"])
+        self.assertIn("Additional feature", str(output.call_args_list))
+        self.assertIn("candidate", ht.Session(sid).latest.s)
+        with self.assertRaisesRegex(ht.Stop, "advanced"):
+            ht.resume_session(sid, False, prompt="duplicate", expected=sid)
+        self.assertEqual(len(ht.Session(sid).ids), 2)
+
+    def test_menu_navigation_and_completed_resume(self):
+        team = ht.launch(self.args)
+        team.execute()
+        sid = team.s["id"]
+        with patch.object(ht, "terminal_ui", return_value=True), patch.object(ht.sys.stdin, "isatty", return_value=True), \
+                patch.object(ht, "home_key", side_effect=["/", "f", "\n", "q"]), \
+                patch.object(ht.sys, "stdout", io.StringIO()) as out, \
+                patch("builtins.input", side_effect=["source", "completed", "/rename Demo", "/back", "/back"]):
+            ht.main([])
+            ht.main(["resume", sid])
+        self.assertEqual(ht.Session(sid).name, "Demo")
+        self.assertIn("Demo", out.getvalue())
+        self.assertEqual(out.getvalue().count("\033[?1049h"), out.getvalue().count("\033[?1049l"))
 
 
 class WorkspaceTests(WorkflowFixture):
@@ -1232,6 +1405,28 @@ class DesktopTests(WorkflowFixture):
         resumed.execute()
         self.assertIn("candidate", resumed.s)
         self.assertEqual(len([b for b in self.agents.briefs if b["role"] == "lead"]), 1)
+
+    def test_follow_up_rechecks_all_repositories_and_keeps_previous_delivery(self):
+        self.workspace()
+        team = self.launch_cli("run", "first")
+        team.execute()
+        self.terms = {"t1b": self.terms["t1b"]}
+        sid = team.s["id"]
+        original = team.state.read_bytes()
+        self.agents.qa = "fail-once"
+        with self.assertRaises(ht.RepairLimit):
+            ht.main(["continue", sid, "second", "--repairs", "0"])
+        follow = ht.Session(sid).latest
+        self.assertEqual(follow.s["base"], team.s["candidate"])
+        qa = follow.s["jobs"]["r0-qa"]
+        self.assertEqual(qa["sha"]["web ui"], team.s["candidate"]["web ui"])
+        self.assertNotEqual(qa["sha"]["source"], team.s["candidate"]["source"])
+        self.assertEqual(ht.session_rows()[0]["status"], "exhausted")
+        self.assertFalse(self.sends)
+        self.assertNotIn("candidate", follow.s)
+        self.assertNotEqual(follow.s["lead_pane"], team.s["lead_pane"])
+        self.assertEqual(team.state.read_bytes(), original)
+        ht.clean(team.tree, team.s["candidate"])
 
     def test_extend_exhausted_workspace_without_old_tabs(self):
         self.workspace()

@@ -352,6 +352,45 @@ Finish any runs that used the older, single-commit report format before upgradin
 4. **Verify.** QA reports each required check, command or manual action, observed result and exit status. The reviewer receives the same commit and QA report. A failure goes to the lead for a bounded correction and fresh verification. An unavailable check blocks progress.
 5. **Deliver.** The supervisor checks for a clean candidate, matching commit IDs and passing verdicts. It runs `git diff --check` and saves `title.txt` and the draft (`mr.md` or `pr.md`) outside the repository. Review the actual diff and evidence before publication. Test evidence is reported by the QA agent. The supervisor validates its structure and commit ID, without independently repeating every test. Remote CI remains a separate check.
 
+## Manage a session
+
+A session is a sequence of development requests. Each request creates a run. The first run ID is also the permanent session ID. Each run has an initial round and its own repairs, worktrees, verification reports and drafts.
+
+Open the home screen with `herdteam` in a UTF-8 terminal. Use the arrow keys or J/K to select a session. Enter opens the prompt. Press / to search, F to filter by status, L to toggle the current project, N to start work in the current directory, A to rename, H for history, R to resume, C to continue, W to watch and Q to quit.
+
+| Command | Behavior |
+| --- | --- |
+| `herdteam run --name "Order API" "Add CSV export"` | Name a new session. Existing sessions default to their project folder name. |
+| `herdteam ls --search order --here` | Find a name, ID or project path in the current project. |
+| `herdteam list --active --json` | List sessions with a supervisor lock as JSON. |
+| `herdteam list --status exhausted` | Show sessions awaiting an increased repair budget. |
+| `herdteam list --all` | Include cleaned sessions. Unreadable records appear separately. |
+| `herdteam rename SESSION_ID "Order exports"` | Change only the display name. |
+| `herdteam history SESSION_ID` | Show requests, run IDs, verified commits, branches and report locations. |
+| `herdteam status SESSION_ID --run RUN_ID` | Inspect a specific run in the session, including the first one. |
+| `herdteam open SESSION_ID` | Keep a prompt open across multiple requests. |
+| `herdteam continue SESSION_ID "Support date ranges"` | Start another request from the completed candidate. |
+
+### Resume or continue
+
+- For interrupted work, `resume SESSION_ID` continues the latest unfinished run in its original Herdr space. An active supervisor can be watched from another interactive terminal. Use `--plain` for logs and scripts.
+- For completed work, interactive `resume SESSION_ID` opens the session prompt. `resume SESSION_ID "New task"` is equivalent to `continue SESSION_ID "New task"`. Run it in the Herdr space where the new agents should start. Old tabs can be closed.
+- Follow-ups verify the exact candidate checkouts, including unchanged repositories. The previous lead's goals, contract and checks provide context. Git identities, source paths and pinned commits must remain available. New work uses a separate local branch per repository and fresh tabs. Each run has its own incremental draft.
+- The new request inherits the role configuration, provider review mode, security option, stage policy, timeouts and parallelism. Prior approvals and issue-closing references do not carry over. Repairs default to three. Use `continue SESSION_ID --repairs 1 "New task"` to set a different budget.
+- After an interrupted setup or failed follow-up, resume the pending run. The previous verified branch and drafts remain available from history. A new request requires a retained, verified latest run.
+
+### Session prompt
+
+Use `/status`, `/status --plain`, `/history`, `/repos`, `/agents`, `/agents JOB_ID`, `/permissions`, `/watch` or `/help`. Use `/rename NAME`, `/resume` or `/resume 4` to change the name, resume work or raise the existing repair total. Enter a new task directly or use `/continue TASK` after successful delivery. `/back` or `/quit` leaves the prompt.
+
+While waiting for an agent report, press Enter for inspection. The supervisor waits for you to leave inspection while agents can keep working. Use `/agents JOB_ID` for the provider, model, pane, paths and available summary. Empty input at the inspection prompt returns to the dashboard. Commands here are read-only. Use a second terminal with `open` for inspection without stopping report collection. Provider approvals stay in their original panes.
+
+### Storage and cleanup
+
+The first run directory stores a versioned `session.json` with the display name and ordered run IDs. Discovery treats older records as single-run sessions and leaves files untouched. Each continuation records its parent and session in its own `run.json`. The supervisor locks the root and current run before dispatch. Readers can inspect saved state while work proceeds.
+
+The session ID follows the latest run for status and resume. **Cleanup always targets the exact run ID supplied.** Use history and preview with `cleanup RUN_ID --dry-run` first. Keep the latest verified worktrees if you plan another request. Reconstruction of cleaned workspaces, queuing and live changes to an active assignment are future work.
+
 ## Inspect, resume and clean up
 
 Use the eight-character run ID printed in the supervisor tab.
