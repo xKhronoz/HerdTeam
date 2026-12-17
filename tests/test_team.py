@@ -70,7 +70,7 @@ class SimulatedAgents:
             elif role == "backend":
                 content = "def greet(name): return 'Hello ' + name\n"
                 if any("previous_run" in b for b in self.briefs):
-                    content += "# Additional feature\n"
+                    content += "# Additional feature " + brief["request"]["prompt"].replace("\n", " ") + "\n"
                 if brief["context"]["feedback"]:
                     content += "# Corrected\n"
             elif role == "docs":

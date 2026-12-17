@@ -383,13 +383,44 @@ Open the home screen with `herdteam` in a UTF-8 terminal. Use the arrow keys or 
 
 Use `/status`, `/status --plain`, `/history`, `/repos`, `/agents`, `/agents JOB_ID`, `/permissions`, `/watch` or `/help`. Use `/rename NAME`, `/resume` or `/resume 4` to change the name, resume work or raise the existing repair total. Enter a new task directly or use `/continue TASK` after successful delivery. `/back` or `/quit` leaves the prompt.
 
-While waiting for an agent report, press Enter for inspection. The supervisor waits for you to leave inspection while agents can keep working. Use `/agents JOB_ID` for the provider, model, pane, paths and available summary. Empty input at the inspection prompt returns to the dashboard. Commands here are read-only. Use a second terminal with `open` for inspection without stopping report collection. Provider approvals stay in their original panes.
+While waiting for an agent report, press Enter for inspection, queue edits or steering. Agents can keep working. Use `/agents JOB_ID` for the provider, model, pane, paths and available summary. Empty input returns to the dashboard. Use a second terminal with `herdteam open SESSION_ID` to leave report collection running. Provider approvals stay in their original panes.
+
+### Queue and steering
+
+Use **T** on the home screen to see tasks. For an independent feature, add it to the queue. For a correction that affects the current delivery, use steering. During active work, plain text prompts you to choose.
+
+| Session prompt | Shell command |
+| --- | --- |
+| `/next Add monthly exports` | `herdteam queue SESSION_ID add "Add monthly exports"` |
+| `/queue` | `herdteam queue SESSION_ID` |
+| `/queue edit TASK_ID Export PDF` | `herdteam queue SESSION_ID edit TASK_ID "Export PDF"` |
+| `/queue move TASK_ID 1` | `herdteam queue SESSION_ID move TASK_ID 1` |
+| `/queue cancel TASK_ID` | `herdteam queue SESSION_ID cancel TASK_ID` |
+| `/queue run` | `herdteam queue SESSION_ID run` |
+| `/clarify Dates include the final day` | `herdteam clarify SESSION_ID "Dates include the final day"` |
+| `/steer Replace polling with events` | `herdteam steer SESSION_ID "Replace polling with events"` |
+| `/steering` | `herdteam steering SESSION_ID` |
+| `/apply ID` or `/withdraw ID` | `herdteam apply SESSION_ID ID` or `herdteam withdraw SESSION_ID ID` |
+| `/pause` then `/resume` | `herdteam pause SESSION_ID` then `herdteam resume SESSION_ID` |
+| `/stop` then `/restart` | `herdteam stop SESSION_ID` then `herdteam restart SESSION_ID` |
+
+**Queue execution.** Only pending tasks can be edited, moved or cancelled. Positions start at 1. An active supervisor drains the queue in order after successful delivery. On an idle completed session, start with `/queue run`. A new task gets its own repair budget, fresh tabs and the verified commit for every repository. Queue management works from a second terminal. The supervisor running the task must also be on this version.
+
+If a task blocks, fails verification or exhausts repairs, later tasks remain pending. Inspect the active run, resolve the problem and use `/resume` or `/resume 5` to raise its repair limit. After a crash, resume in the original Herdr workspace. The first run directory holds `control.json` and a separate lock for short updates. Each queued task or approved correction has a stable ID linked to the new run before any Git setup. Recovery uses that link to resume the same run. A task marked running has been assigned a run. Check the session status to see whether that run is paused or blocked.
+
+**Steering and approvals.** A proposal holds new work and draft delivery. Review the run, revision, stage, jobs, repositories, checks and permission mode. Type `apply ID` with the displayed proposal ID to accept, or press Enter to withdraw. If the prompt is interrupted, inspect `/steering` and use `/apply ID` or `/withdraw ID`. Only one proposal can be open. If the preview has become stale, withdraw it and preview again. If the supervisor has paused, resume it after deciding.
+
+Clarifications and scope changes both require review. HerdTeam retains the old branch, reports and worktrees, then creates a fresh revision from the task's original pinned commits. Unverified changes stay in the old run. Confirm the lead's revised plan before any new writer starts, even in continuous mode. Check the assignments and tests against your correction. The selected repositories and provider permissions stay fixed. All verification runs again, including checks that might be unaffected. A completed delivery accepts new tasks through continuation or the queue.
+
+**Pause and stop.** Both prevent new prompts, integration and delivery at safe boundaries. A Git operation or provider call already underway can finish. Stop persists until restart. Neither command kills processes, types into provider tabs or grants permissions. Inspect outstanding tabs separately. Use the session prompt or shell to resume, restart or start an idle queue.
 
 ### Storage and cleanup
 
 The first run directory stores a versioned `session.json` with the display name and ordered run IDs. Discovery treats older records as single-run sessions and leaves files untouched. Each continuation records its parent and session in its own `run.json`. The supervisor locks the root and current run before dispatch. Readers can inspect saved state while work proceeds.
 
-The session ID follows the latest run for status and resume. **Cleanup always targets the exact run ID supplied.** Use history and preview with `cleanup RUN_ID --dry-run` first. Keep the latest verified worktrees if you plan another request. Reconstruction of cleaned workspaces, queuing and live changes to an active assignment are future work.
+The session ID follows the latest run for status and resume. **Cleanup always targets the exact run ID supplied.** Press **X** on the home screen to choose a run or use `/cleanup [RUN_ID] [--dry-run]` at the session prompt. Omitting the run ID there selects the latest run. Review the listed paths and type the exact run ID for completed work or `abandon RUN_ID` for unfinished work. Finish or cancel pending tasks and resolve outstanding steering before cleaning the latest run. Keep the latest verified worktrees if you plan another request.
+
+Press **D**, use `/delete` or run `herdteam delete SESSION_ID` after cleaning every run, including superseded revisions. Preview with `/delete --dry-run` or `herdteam delete SESSION_ID --dry-run`. Only `delete SESSION_ID` confirms the move. The supervisor moves the session's records, drafts and reports together under `trash/SESSION_ID-RANDOM/` in the state directory. It prints the destination. Git branches and source repositories remain in place. To recover the history, move all run directories back to the state directory with their original IDs, without overwriting any existing directories. Restoring history leaves the worktrees cleaned.
 
 ## Inspect, resume and clean up
 
