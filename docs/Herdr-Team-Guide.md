@@ -379,6 +379,25 @@ Open the home screen with `herdteam` in a UTF-8 terminal. Use the arrow keys or 
 - The new request inherits the role configuration, provider review mode, security option, stage policy, timeouts and parallelism. Prior approvals and issue-closing references do not carry over. Repairs default to three. Use `continue SESSION_ID --repairs 1 "New task"` to set a different budget.
 - After an interrupted setup or failed follow-up, resume the pending run. The previous verified branch and drafts remain available from history. A new request requires a retained, verified latest run.
 
+### Find a supervisor command
+
+Press **?** on the home screen to see all shortcuts grouped by purpose. Press Enter to return to your selection. The session prompt opens with a short summary and suggested commands. A paused run suggests `/resume`. A stopped run needs `/restart`. For the full dashboard, use `/status`.
+
+| Input at the session prompt | Result |
+| --- | --- |
+| `/help` or `?` | Suggested actions and the topic index |
+| `/help inspect` | Progress, checks, assignments and provider prompts |
+| `/help run` | When to resume, continue, pause, stop or restart |
+| `/help queue` | Schedule or reorder future tasks |
+| `/help steer` | Review changes to the current task |
+| `/help session` | Rename, get help or leave |
+| `/help cleanup` | Preview worktree cleanup or session deletion |
+| `/help all` | All commands available in this prompt, grouped by purpose |
+
+For a specific command, include its slash. For example, `/help /queue` explains the task list and `/help /queue move` explains how to move a pending task. You can omit the slash when the name differs from a topic. Try `/help resume` to understand repair totals. A keyword such as `/help approval` searches the command names and descriptions. Looking up an action never runs it.
+
+During a report wait, press Enter and type `/help` to see commands available there. Press Enter at the supervisor prompt to return. If you need the full session prompt, use `herdteam open SESSION_ID` in another terminal.
+
 ### Session prompt
 
 Use `/status`, `/status --plain`, `/history`, `/repos`, `/agents`, `/agents JOB_ID`, `/permissions`, `/watch` or `/help`. Use `/rename NAME`, `/resume` or `/resume 4` to change the name, resume work or raise the existing repair total. Enter a new task directly or use `/continue TASK` after successful delivery. `/back` or `/quit` leaves the prompt.
