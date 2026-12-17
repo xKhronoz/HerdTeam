@@ -104,7 +104,7 @@ Each agent starts in a named background tab in its own checkout. The desktop app
 
 For follow-ups, HerdTeam reuses a verified idle terminal with `hc send --if idle`. If Core reports completion without an idle state, or the CLI does not report its status, the next brief opens in a new numbered tab for that role and worktree. The new session gets the brief and recorded progress. It does not inherit the previous chat. A blocked or unfinished turn needs attention before the run proceeds.
 
-An explicitly started TUI inside a desktop terminal uses the TUI workspace. To get native tabs, start a new run from a regular desktop terminal. `herdteam status RUN_ID` shows the saved runtime and space. Resume in the same runtime and space, keeping the original agents open. Older runs belong to the TUI.
+An explicitly started TUI inside a desktop terminal uses the TUI workspace. To get native tabs, start a new run from a regular desktop terminal. `herdteam status RUN_ID` shows the saved runtime and space. Resume in the same runtime and space, keeping agents with outstanding work open. Older runs without a recorded runtime belong to the TUI.
 
 ## Uninstall or upgrade
 
@@ -275,7 +275,7 @@ Only the assigned writers launch. Even a single-writer job gets a separate QA se
 | --- | --- |
 | `--lead agy` | Change the coordinator for this run. Other specialists keep their assignments. |
 | `--parallel 2` | Cap concurrently assigned workers and reviewers. Default 3. Completed tabs stay open for inspection. |
-| `--repairs 0` | Stop on the first QA or review failure. Default 1 automatic repair cycle, maximum 2. |
+| `--repairs N` | Allow N repair rounds after initial work. New runs default to 3. Use 0 to stop on the first QA or review failure. |
 | `--auto` | Request sandboxed automatic review in both providers for a trusted project. The demo enables this by default. |
 | `--approve` | Pause at the plan, each implementation batch, QA, review and release notes. Answer in the original shell. |
 | `--security` | Always include the additional defensive review. The lead may also request it. |
@@ -296,7 +296,7 @@ Both commands request automatic review. The second also asks for stage approval 
 
 | Provider | Tool requests | Folder trust |
 | --- | --- | --- |
-| [Codex CLI](https://developers.openai.com/codex/cli/reference/) | `--approve-for-me` uses automatic review with the workspace-write sandbox. | The demo passes a temporary [project trust setting](https://developers.openai.com/codex/config-reference/) for the exact checkout. Real projects use Codex's own trust decision, so the first session can ask about the repository. |
+| [Codex CLI](https://developers.openai.com/codex/cli/reference/) | `--approve-for-me` uses automatic review with the workspace-write sandbox. | Each automatic session receives a temporary [project trust setting](https://developers.openai.com/codex/config-reference/) for its verified launch directory. |
 | [Antigravity CLI](https://antigravity.google/docs/cli/reference/) | `--sandbox --mode auto` requests automatic review of commands. | For each automatic session, `--settings` supplies the agent's exact checkout in `trustedWorkspaces`. |
 
 HerdTeam verifies each agent checkout against its source Git repository. In a workspace, a shared role starts in a generated folder containing only its detached child checkouts. A writer starts inside its assigned detached checkout. It passes the agent's own mailbox through `--add-dir`. HerdTeam does not edit either provider's global trust list. Use automatic review only when you trust the repository's code, hooks and configuration.
@@ -349,7 +349,7 @@ Finish any runs that used the older, single-commit report format before upgradin
 1. **Plan.** The lead inspects the code and baseline, specifies acceptance criteria and checks, and groups assignments by dependency. Parallel roles must have disjoint literal file or directory paths.
 2. **Build.** Each writer gets a detached Git worktree at the batch's starting commit. The supervisor sends a short Herdr prompt referencing a private brief. Every role must write a structured result tied to the expected commit as its last file operation. HerdTeam waits for a working agent to settle when status is available. For a CLI without status reporting, the written handoff signals completion. An idle terminal alone never counts as success.
 3. **Integrate.** The supervisor checks changed paths against declared ownership and the writer's report, stages the listed files, runs whitespace checks, commits each increment locally and cherry-picks the ordered commits onto `feat/herdr-<run-id>`. Conflicts halt integration. The next wave receives the updated commits.
-4. **Verify.** QA reports each required check, command or manual action, observed result and exit status. The reviewer receives the same commit and QA report. A failure goes to the original lead for a bounded correction and fresh verification. An unavailable check blocks progress.
+4. **Verify.** QA reports each required check, command or manual action, observed result and exit status. The reviewer receives the same commit and QA report. A failure goes to the lead for a bounded correction and fresh verification. An unavailable check blocks progress.
 5. **Deliver.** The supervisor checks for a clean candidate, matching commit IDs and passing verdicts. It runs `git diff --check` and saves `title.txt` and the draft (`mr.md` or `pr.md`) outside the repository. Review the actual diff and evidence before publication. Test evidence is reported by the QA agent. The supervisor validates its structure and commit ID, without independently repeating every test. Remote CI remains a separate check.
 
 ## Inspect, resume and clean up
@@ -363,6 +363,39 @@ herdteam resume a1b2c3d4
 
 Reports, briefs, the candidate worktree and `run.json` live under `~/.local/state/herdr-team/<run-id>/` by default. Set `HERDTEAM_HOME` to a private directory outside your repositories to relocate future runs. Keep that setting consistent when resuming.
 
+### Read the terminal dashboard
+
+In an interactive UTF-8 terminal, `run`, `demo` and `resume` update a single screen. The workflow shows the current round. The table lists each agent's role, pane and result. A wide window also shows the provider, model and repository details. **Report** means a handoff file exists and the supervisor still needs to validate it. **Passed** means the supervisor accepted a successful check or review. **Integrated** means the writer's commits are on the local candidate branch.
+
+When you use `--approve`, the supervisor leaves the live display to show the plan and ask for a decision. Provider prompts still belong to the agent's tab. A blocked agent appears with its pane and reason when available. The supervisor leaves a summary in your terminal on completion or interruption.
+
+| Command | Output |
+| --- | --- |
+| `herdteam status a1b2c3d4` | One snapshot of the latest round, including the repair limit, findings and candidate revisions. |
+| `herdteam status a1b2c3d4 --watch` | Read-only view in a second terminal. It reloads the saved run every two seconds and checks for blocked agents about every ten seconds. Ctrl+C exits this view without interrupting the supervisor. |
+| `herdteam status a1b2c3d4 --plain` | All rounds, individual commit subjects and checkout paths. |
+| `herdteam status a1b2c3d4 --ui > status.txt` | A formatted snapshot without terminal control sequences. |
+
+The dashboard uses the Python standard library. Set `NO_COLOR=1` for a monochrome layout. Redirection, CI and terminals with `TERM=dumb` default to the original log format. Use `--plain` with `run`, `demo` or `resume` to keep the full event log and JSON plan visible in any terminal.
+
+### Extend a repair limit
+
+Round `r0` is the initial work. Repairs start at `r1`. New runs and demos allow three repairs by default. A plain resume keeps the saved limit, including on older runs. To raise the total after the first repair failed, run the following in the original desktop space or TUI workspace.
+
+```sh
+herdteam resume a1b2c3d4 --repairs 3
+```
+
+This allows rounds `r2` and `r3`. Repeating the same command adds no extra attempts. HerdTeam rejects a lower limit. The supervisor checks the candidate against the recorded commits and reuses completed jobs. When a new repair starts on resume, a fresh lead tab opens at the reviewed commits. The previous lead tab can be closed once its work is complete.
+
+The lead receives reviewer notes grouped by overlapping file and line ranges or matching text. Each note retains its sources. Recurring groups identify earlier rounds so the lead can revisit the previous fix and request regression checks. QA and review still have to pass before delivery.
+
+When verification exhausts the limit, `partial-rN.md` records the integrated commits, report paths, outstanding findings and a command to extend the run. It stays available after subsequent repairs. Older runs may have only the individual reports. You can extend those runs directly. Keep the candidate intact and skip cleanup while you intend to resume.
+
+### Diagnose a paused agent
+
+While waiting, the supervisor checks for blocked agents. You can also run `herdteam status RUN_ID` from another terminal. Look for the tab name, provider, pane and the reported type of prompt. If Herdr supplies no reason, inspect that tab. HerdTeam uses structured status and leaves decisions about sensitive operations to you.
+
 - A blocked agent needs attention in its own tab. Resolve the prerequisite, then ask it to complete the same brief and replace its blocked result. Resume from the original desktop space or TUI workspace. The supervisor reuses accepted reports and worktree commits.
 - If the lead returned an empty plan (`"waves": []`), repeating `resume` reads that same report. For implementation work, ask the lead to replace the result for the same brief with at least one real writer assignment, then resume. If the request depends on unstaged files from the original checkout, the lead should report `BLOCKED`. Normal runs see committed snapshots only. A new wave cannot make those files appear.
 - If startup timed out, inspect the tab and finish sign-in or trust review. If prompt delivery is uncertain, check its history before pasting the displayed prompt once. Never blindly submit a second copy.
@@ -371,7 +404,7 @@ Reports, briefs, the candidate worktree and `run.json` live under `~/.local/stat
 
 ### Retire a finished or unfinished run
 
-If you intend to resume, keep the agent sessions open and skip cleanup. Otherwise, stop any running supervisor with Ctrl+C in its original tab and close this run's agent tabs. Ctrl+C alone leaves the agents running.
+If you intend to resume, keep agents with unfinished work open and skip cleanup. Otherwise, stop any running supervisor with Ctrl+C in its original tab and close this run's agent tabs. Ctrl+C alone leaves the agents running.
 
 ```sh
 herdteam cleanup a1b2c3d4 --dry-run
