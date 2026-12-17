@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from urllib.parse import quote
 import urllib.request
 
@@ -575,8 +576,271 @@ def blocked_reason(record):
     return "approval or question (reason unavailable)" if blocked else None
 
 
+def repair_state(state):
+    jobs = state["jobs"]
+    used = max((int(m[1]) for k in jobs if (m := re.fullmatch(r"r(\d+)-lead", k))), default=0)
+    current = [job for key, job in jobs.items() if key.startswith(f"r{used}-") or key == "release"]
+    exhausted = (not state.get("candidate") and used == state["repairs"]
+                 and any(j.get("reply", {}).get("status") == "FAIL" for j in current)
+                 and all("reply" in j for j in current))
+    return used, current, exhausted
+
+
+def terminal_ui():
+    return (sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+            and not os.environ.get("CI") and (sys.stdout.encoding or "").lower() == "utf-8")
+
+
+def display_text(value):
+    # Treat agent and repository strings as text, never as terminal instructions.
+    return "".join(c if c.isprintable() else " " for c in str(value))
+
+
+def cell(value, width, *, pad=True):
+    """Clip before adding terminal styles. Wide characters take two cells."""
+    if width <= 0:
+        return ""
+    parts = []
+    used = 0
+    for ch in display_text(value):
+        size = 0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if used + size > width:
+            while parts and used >= width:
+                used -= parts.pop()[1]
+            parts.append(("…", 1))
+            used += 1
+            break
+        parts.append((ch, size))
+        used += size
+    return "".join(ch for ch, _ in parts) + (" " * (width - used) if pad else "")
+
+
+class Dashboard:
+    """Render the saved run. Only the foreground supervisor or watcher redraws."""
+
+    def __init__(self, team):
+        self.team = team
+        self.color = terminal_ui() and "NO_COLOR" not in os.environ
+        self.active = False
+        self.alerts = []
+        self.event = ""
+        self.started = time.monotonic()
+
+    def style(self, text, code):
+        return f"\033[{code}m{text}\033[0m" if self.color else text
+
+    def verdict(self, job):
+        reply = job.get("reply", {})
+        if reply.get("status") == "FAIL":
+            return "× Failed", "1;31"
+        if job.get("integrated"):
+            return "✓ Integrated", "32"
+        if reply:
+            checked = job["role"] in {"qa", "review", "review-codex", "security"}
+            return ("✓ Passed" if checked else "✓ Done"), "32"
+        if any(a.startswith(job["name"] + " ") and "blocked" in a.lower() for a in self.alerts):
+            return "! Blocked", "1;33"
+        if Path(job["result"]).is_file():
+            return "◇ Report", "36"
+        return ("● Waiting" if job["phase"] == "sent" else "● " + job["phase"].title()), "36"
+
+    def show_plan(self, plan, prefix):
+        self.leave()
+        print(f"\n  PLAN  /  {prefix}")
+        for field in ("goal", "baseline", "contract", "security", "acceptance", "checks"):
+            values = plan[field] if isinstance(plan[field], list) else [plan[field]]
+            for value in values:
+                print(f"  {field.title():12} {display_text(value)}")
+        for i, wave in enumerate(plan["waves"], 1):
+            for job in wave:
+                repo = display_text(job.get("repo", self.team.repo.name))
+                print(f"  Wave {i}  ·  {job['role']}  ·  {repo}")
+                print("     ", display_text(job["task"]))
+                print("      Files  " + display_text(", ".join(job["owns"])))
+
+    def show_drafts(self, targets):
+        self.snapshot()
+        for name, path in targets.items():
+            print("  Checkout   " + display_text(self.team.paths(self.team.tree)[name]))
+            print("  Draft      " + display_text(path))
+
+    def render(self, columns, height=None, *, paused=False, watching=False):
+        team = self.team
+        s = team.s
+        used, current, exhausted = repair_state(s)
+        done = bool(s.get("candidate"))
+        width = max(1, min(columns - 3, 120))
+        live = height is not None
+        if width < 20 or (live and height < 8):
+            return cell(f"HerdTeam {s['id']} · expand terminal", width, pad=False)
+        compact = width < 65 or (live and height < 17)
+        fmt = self.style
+        lines = []
+
+        def add(value="", code=None):
+            text = cell(value, width, pad=False)
+            lines.append(fmt(text, code) if code else text)
+
+        def rule(title):
+            add(f"── {title} ".ljust(width, "─"), "2")
+
+        if done:
+            badge, tone = "DRAFT READY", "1;32"
+        elif s.get("cleanup_started"):
+            badge, tone = "CLEANUP", "1;33"
+        elif exhausted:
+            badge, tone = "REPAIR LIMIT", "1;31"
+        elif self.alerts:
+            badge, tone = "ATTENTION", "1;33"
+        elif paused:
+            badge, tone = "PAUSED", "1;33"
+        else:
+            badge, tone = ("RUNNING" if live and not watching else "STATUS"), "1;36"
+        title = f"HerdTeam  /  {s['id']}"
+        if width >= 56:
+            title += f"  /  {team.repo.name}"
+        space = width - len(badge) - 2
+        if space >= 21:
+            lines.append(fmt(cell(title, space), "1;36") + "  " + fmt(badge, tone))
+        else:
+            add(s["id"] + "  " + badge, tone)
+        approvals = "auto review" if s.get("auto") else "standard prompts"
+        gates = "stage approvals" if s["manual"] else "continuous"
+        if not compact:
+            add(f"{s['branch']}   ·   {team.runtime.upper()}   ·   {approvals}   ·   {gates}", "2")
+        def count(number, noun):
+            return f"{number} {noun}" + ("" if number == 1 else "s")
+
+        commits = sum(1 for j in s["jobs"].values() for item in j.get("increments", []) if item.get("integrated"))
+        failures = {j["role"]: j["reply"] for j in current if j.get("reply", {}).get("status") == "FAIL"}
+        findings = sum(len(r["findings"]) for role, r in failures.items() if role != "qa")
+        stats = [f"Repairs {used}/{s['repairs']}", count(len(team.sources), "repo"), count(commits, "commit")]
+        if findings:
+            stats.append(count(findings, "finding"))
+            if not live and not compact:
+                groups = repair_feedback(failures, [], team.repositories or ())["groups"]
+                if len(groups) < findings:
+                    stats[-1] += " in " + count(len(groups), "group")
+        if compact:
+            stats = [stats[0], stats[-1]]
+        add("   ·   ".join(stats))
+
+        stages = ("Plan", "Build", "QA", "Review", "Draft")
+        def stage(job):
+            role = job["role"]
+            return 1 if role in WRITERS else {"lead": 0, "qa": 2, "release": 4}.get(role, 3)
+
+        index = max(map(stage, current), default=0)
+        steps = []
+        for i, name in enumerate(stages):
+            if done or i < index:
+                symbol, color = "✓", "32"
+            elif i == index:
+                symbol, color = ("×", "1;31") if failures else ("●", "1;36")
+            else:
+                symbol, color = "○", "2"
+            steps.append(fmt(f"{symbol} {name}", color))
+        if width >= 43:
+            lines.append(("  ──  " if width >= 60 else "  ").join(steps))
+        else:
+            add("Stage  " + stages[index])
+        if s.get("cleanup_started"):
+            add(f"Retry cleanup for {s['id']}", "1;33")
+        elif exhausted:
+            command = f"herdteam resume {s['id']} --repairs {max(DEFAULT_REPAIRS, used + 1)}"
+            if width >= len(command) + 8:
+                add("Next    " + command, "1;33")
+            else:
+                for start in range(0, len(command), width):
+                    add(command[start:start + width], "1;33")
+        elif self.alerts:
+            for alert in self.alerts:
+                add("! " + alert, "1;33")
+        elif done:
+            add("Local drafts only. Nothing published.", "32")
+        elif self.event and live:
+            add(self.event, "36")
+        plan = s["jobs"].get(f"r{used}-lead", {}).get("reply")
+        if plan and not compact:
+            add("Goal    " + plan["goal"])
+
+        rule(f"REPAIR {used}" if used else "INITIAL ROUND")
+        fields = [("Agent", 15), ("Provider", 12), ("Pane", 8), ("Status", 14)]
+        if width >= 94:
+            fields.insert(2, ("Model", 23))
+        if width < 60:
+            fields = [("Agent", 14), ("Pane", 7), ("Status", 14)]
+        if width < 36:
+            fields = [("Agent", width - 12), ("Status", 12)]
+        remaining = width - sum(n for _, n in fields)
+        add("".join(name.ljust(n) for name, n in fields) + ("Details" if remaining >= 7 else ""), "2")
+        rows = []
+        for job in current:
+            spec = team.roles[job["role"]]
+            label, color = self.verdict(job)
+            data = {"Agent": job["role"], "Provider": "Codex" if spec["kind"] == "codex" else "Antigravity",
+                    "Model": spec.get("selected") or "default", "Pane": job.get("pane", "—"), "Status": label}
+            row = "".join(fmt(cell(data[key], n), color if key == "Status" else "1" if key == "Agent" else "0")
+                          for key, n in fields)
+            notes = failures.get(job["role"], {}).get("findings") or []
+            info = [job.get("repo"), job.get("integrated", "")[:10],
+                    count(len(notes), "finding") if isinstance(notes, list) and notes else None]
+            detail = " · ".join(x for x in info if x)
+            rows.append(row + (cell(detail, remaining, pad=False) if remaining > 0 else ""))
+        if live:
+            available = max(1, height - len(lines) - 3)
+            if len(rows) > available:
+                rows = rows[-available:]
+        lines.extend(row.rstrip() for row in rows)
+        if not current:
+            add("Preparing worktrees…" if s.get("preparing") else "Waiting for the lead…", "2")
+        if not compact and (not live or len(lines) + len(team.sources) + 4 <= height):
+            rule("REPOSITORIES")
+            tips = {}
+            for j in s["jobs"].values():
+                if j.get("integrated"):
+                    tips[j.get("repo")] = j["integrated"]
+            for name, repo in team.sources.items():
+                base = revision(s["base"], name)
+                change = " → " + tips[name][:12] if name in tips else "   unchanged"
+                add(cell(repo.name, min(34, width - 31)) + "  " + base[:12] + change)
+        if live:
+            elapsed = int(time.monotonic() - self.started)
+            hint = "Watching  ·  Ctrl+C stops this view" if watching else "Ctrl+C pauses the supervisor"
+            lines = lines[:max(0, height - 2)]
+            add(f"{elapsed // 60:02}:{elapsed % 60:02}   {hint}", "2")
+        else:
+            rule("RUN FILES")
+            lines.append(display_text(team.root))
+            partial = team.root / f"partial-r{used}.md"
+            if partial.is_file():
+                lines.append(display_text(partial))
+            add(f"Full history    herdteam status {s['id']} --plain", "2")
+        return "\n".join("  " + line for line in lines)
+
+    def refresh(self, *, watching=False):
+        size = shutil.get_terminal_size()
+        frame = self.render(size.columns, size.lines, watching=watching)
+        if not self.active:
+            self.active = True
+            sys.stdout.write("\033[?1049h")
+        sys.stdout.write("\033[H" + frame.replace("\n", "\033[K\r\n") + "\033[K\033[J")
+        sys.stdout.flush()
+
+    def leave(self):
+        if self.active:
+            sys.stdout.write("\033[?1049l")
+            sys.stdout.flush()
+            self.active = False
+
+    def snapshot(self, *, paused=False):
+        self.leave()
+        print(self.render(shutil.get_terminal_size().columns, paused=paused), flush=True)
+
+
 class Team:
     def __init__(self, folder):
+        self.ui = None
         self.root = Path(folder)
         self.state = self.root / "run.json"
         # The checkpoint includes validated reports from all previous rounds.
@@ -601,6 +865,15 @@ class Team:
 
     def checkpoint(self):
         save(self.state, self.s)
+        if self.ui:
+            self.ui.refresh()
+
+    def note(self, message):
+        if self.ui:
+            self.ui.event = message.strip()
+            self.ui.refresh()
+        else:
+            print(message, flush=True)
 
     def paths(self, tree, target=None):
         """Shared roles see sibling checkouts. Each writer gets one repository."""
@@ -725,7 +998,7 @@ class Team:
         jobs[key] = job
         self.checkpoint()
         label = f"   {target}" if target else ""
-        print(f"  {job['name']}   {spec['kind']}   {spec['selected'] or 'CLI default'}{label}", flush=True)
+        self.note(f"  {job['name']}   {spec['kind']}   {spec['selected'] or 'CLI default'}{label}")
         if self.runtime == "gui":
             self.submit(job)
             return
@@ -745,7 +1018,7 @@ class Team:
             except Stop as e:
                 if "agent_not_ready" not in str(e):
                     raise
-                print(f"  Check {name} for a trust, sign-in or startup prompt.", flush=True)
+                self.note(f"  Check {name} for a trust, sign-in or startup prompt.")
                 self.ready(job)
         self.submit(job)
 
@@ -783,7 +1056,7 @@ class Team:
             job["name"] = f"ht-{self.s['id']}-{tree.name}-{len(self.s['gui_tabs']) + 1}"
             job.pop("pane")
             job.pop("tab")
-            print(f"  Continuing in {job['name']}", flush=True)
+            self.note(f"  Continuing in {job['name']}")
         argv = [spec["kind"]]
         if spec["kind"] == "codex":
             argv.append("--no-daemon")
@@ -883,17 +1156,26 @@ class Team:
         if job["phase"] != "sent" and not path.exists():
             raise Stop(f"Unconfirmed delivery to {job['name']}. Inspect that tab. If absent there, paste this once:\n{self.prompt(job)}")
         limit = time.monotonic() + 60 * self.s["minutes"]
-        print(f"  Waiting for {job['name']}. Handle any questions in its tab.", flush=True)
+        self.note(f"  Waiting for {job['name']}. Handle any questions in its tab.")
         next_check, previous = 0, set()
         while not path.exists():
             if time.monotonic() >= limit:
                 raise Stop(f"No report yet from {job['name']}. Check its tab. The task was not resent.")
             if time.monotonic() >= next_check:
                 alerts = set(self.diagnostics())
-                for alert in sorted(alerts - previous):
-                    print("  " + alert, flush=True)
+                if self.ui:
+                    self.ui.alerts = sorted(alerts)
+                else:
+                    for alert in sorted(alerts - previous):
+                        print("  " + alert, flush=True)
                 previous, next_check = alerts, time.monotonic() + 10
+            if self.ui:
+                self.ui.refresh()
             time.sleep(2)
+        if self.ui:
+            self.ui.alerts = []
+            self.ui.event = f"Checking the report from {job['name']}"
+            self.ui.refresh()
         self.ready(job)
         data = read(path)
         start = job.get("commit", job["sha"])
@@ -925,7 +1207,7 @@ class Team:
             job["commit"] = sha
             job.setdefault("increments", []).append(dict(sha=sha, subject=data["commit"]["subject"],
                                                          evidence=data["evidence"], result=str(path)))
-            print(f"  {sha[:12]} {data['commit']['subject']}", flush=True)
+            self.note(f"  {sha[:12]} {data['commit']['subject']}")
             if data["more"]:
                 self.next_increment(key, job)
                 return None
@@ -1017,6 +1299,9 @@ class Team:
     def gate(self, label):
         if not self.s["manual"] or label in self.s["approved"]:
             return
+        if self.ui:
+            self.ui.leave()
+            print(f"\n  HerdTeam  /  {self.s['id']}  ·  {label}")
         require(input(f"Proceed with {label}? [y/N] ").strip().lower() in {"yes", "y"}, "Paused by operator")
         self.s["approved"].append(label)
         self.checkpoint()
@@ -1066,10 +1351,10 @@ class Team:
                 last = s["jobs"].get(f"r{s['repairs']}-qa")
                 if last and "reply" in last:
                     clean(self.tree, last["sha"])
-                print(f"Extending total repairs from {s['repairs']} to {repairs}.", flush=True)
+                self.note(f"Extending total repairs from {s['repairs']} to {repairs}.")
                 s["repairs"] = repairs
                 self.checkpoint()
-        print(f"Run {s['id']}  ·  {s['branch']}  ·  {self.root}", flush=True)
+        self.note(f"Run {s['id']}  ·  {s['branch']}  ·  {self.root}")
         head = s["base"]
         failed = None
         original = None
@@ -1082,7 +1367,7 @@ class Team:
             instructions = {k: self.roles[k]["mission"] for k in WRITERS}
             if failed and key not in s["jobs"]:
                 clean(self.tree, head)
-                print(f"Starting repair {attempt} of {s['repairs']}", flush=True)
+                self.note(f"Starting repair {attempt} of {s['repairs']}")
             self.dispatch(key, "lead", head, dict(available_writers=instructions, original=original, failure=failed))
             plan = self.collect(key)
             if original is None:
@@ -1094,7 +1379,10 @@ class Team:
             if "reply" not in s["jobs"].get(prefix + "-qa", {}):
                 s["required"] = plan["checks"]
                 self.checkpoint()
-                print(json.dumps(plan, indent=2), flush=True)
+                if not self.ui:
+                    print(json.dumps(plan, indent=2), flush=True)
+                elif s["manual"]:
+                    self.ui.show_plan(plan, prefix)
             self.gate(prefix + " plan")
             for index, wave in enumerate(plan["waves"]):
                 self.gate(f"{prefix} wave {index+1}")
@@ -1151,7 +1439,7 @@ class Team:
             failed = repair_feedback(failed, history, self.repositories or ())
             history.append(failed["groups"])
             repeated = sum(bool(g["previous_rounds"]) for g in failed["groups"])
-            print(f"{prefix} · {len(failed['groups'])} finding groups, {repeated} recurring", flush=True)
+            self.note(f"{prefix} · {len(failed['groups'])} finding groups, {repeated} recurring")
             if attempt == s["repairs"]:
                 clean(self.tree, head)
                 path, retry = self.partial_report(attempt, head, failed, qa, reviews)
@@ -1187,6 +1475,9 @@ class Team:
             self.write_draft(path, name, revision(head, name), report, qa, reviews)
         s["candidate"] = head
         self.checkpoint()
+        if self.ui:
+            self.ui.show_drafts(targets)
+            return
         if not self.repositories:
             print(f"Local candidate {head}\nCheckout {self.tree}\nDraft {self.draft}\n"
                   f"No push or {self.draft_kind} was made.")
@@ -1337,7 +1628,7 @@ def launch(args):
         if git(root, "status", "--porcelain", "-uall"):
             label = f"{root.name} · " if multi else ""
             print(f"{label}Using committed HEAD only. Local edits are excluded.", flush=True)
-        if multi:
+        if multi and not getattr(args, "ui", False):
             print(f"  {root.name}  {bases[root.name][:12]}", flush=True)
         # An explicit trusted host applies only to the issue source or a matching origin.
         projects[root.name] = project_origin(root, host, require_match=not multi or root.name == issue_repo)
@@ -1381,15 +1672,20 @@ def existing(run_id):
 
 def status(team):
     s = team.s
+    if team.ui:
+        team.ui.alerts = list(team.diagnostics())
+        if s.get("candidate"):
+            clean(team.tree, s["candidate"])
+            team.ui.show_drafts(team.targets(s["candidate"]))
+        else:
+            team.ui.snapshot()
+        return
     print(f"{s['id']}  {s['repo']}  {s['branch']}\n{team.root}")
     print(f"Herdr runtime: {team.runtime.upper()} · {s['workspace']}")
     show_approvals(s)
-    attempts = [int(m[1]) for key in s["jobs"] if (m := re.fullmatch(r"r(\d+)-lead", key))]
-    used = max(attempts, default=0)
+    used, _, exhausted = repair_state(s)
     print(f"Repairs started: {used}/{s['repairs']}")
-    if not s.get("candidate") and used == s["repairs"] and any(
-            key.startswith(f"r{used}-") and job.get("reply", {}).get("status") == "FAIL"
-            for key, job in s["jobs"].items()):
+    if exhausted:
         partial = team.root / f"partial-r{used}.md"
         if partial.is_file():
             print("Partial report", partial)
@@ -1415,6 +1711,30 @@ def status(team):
         targets = team.targets(s["candidate"])
         for name in team.sources:
             print("Local candidate", name, s["candidate"][name], targets.get(name, "unchanged"))
+
+
+def watch(team):
+    """Read checkpoints without acquiring the supervisor lock or sending prompts."""
+    screen = team.ui
+    next_check = 0
+    try:
+        while not team.s.get("candidate") and not team.s.get("cleaned") and not repair_state(team.s)[2]:
+            if time.monotonic() >= next_check:
+                screen.alerts = list(team.diagnostics())
+                next_check = time.monotonic() + 10
+            screen.refresh(watching=True)
+            time.sleep(2)
+            team = Team(team.root)
+            screen.team = team
+    except KeyboardInterrupt:
+        return
+    finally:
+        screen.leave()
+    if team.s.get("cleaned"):
+        print("Cleaned. Retained branch", team.s["branch"], "and reports", team.root)
+    else:
+        team.ui = screen
+        status(team)
 
 
 def cleanup_plan(team):
@@ -1601,7 +1921,14 @@ def main():
     resume.add_argument("id")
     resume.add_argument("--repairs", type=repair_limit, metavar="N",
                         help="Raise the saved total repair limit, including rounds already used")
-    cmds.add_parser("status").add_argument("id")
+    inspect = cmds.add_parser("status", help="Show a run and its current verification results")
+    inspect.add_argument("id")
+    view = inspect.add_mutually_exclusive_group()
+    view.add_argument("--watch", action="store_true", help="Follow a run in this terminal until Ctrl+C")
+    view.add_argument("--ui", action="store_true", help="Render a dashboard snapshot even when redirected")
+    view.add_argument("--plain", action="store_true", help="List all rounds, commits and paths as plain text")
+    for action in (run, demo, resume):
+        action.add_argument("--plain", action="store_true", help="Print the event log instead of a live dashboard")
     remove = cmds.add_parser("cleanup", help="Remove clean worktrees, keeping the branch and run records")
     remove.add_argument("id")
     remove.add_argument("--dry-run", action="store_true", help="Inspect worktrees without removing them")
@@ -1612,6 +1939,8 @@ def main():
     if args.cmd == "doctor":
         doctor(args.lead)
         return
+    if args.cmd != "cleanup":
+        args.ui = getattr(args, "ui", False) or (not args.plain and terminal_ui())
     if args.cmd in {"run", "demo"}:
         require(args.minutes > 0, "Use a positive timeout")
         team = launch(args)
@@ -1621,6 +1950,12 @@ def main():
         print("Cleaned. Retained branch", team.s["branch"], "and reports", team.root)
         return
     if args.cmd == "status":
+        if args.ui:
+            team.ui = Dashboard(team)
+        if args.watch:
+            require(args.ui, "Use --watch in an interactive UTF-8 terminal.")
+            watch(team)
+            return
         status(team)
         return
     lock_path = team.root / "supervisor.lock"
@@ -1633,6 +1968,8 @@ def main():
         if team.s.get("cleaned"):
             print("Already cleaned.", team.root)
             return
+        if args.cmd != "cleanup" and args.ui:
+            team.ui = Dashboard(team)
         if args.cmd == "cleanup":
             cleanup(team, dry_run=args.dry_run)
         elif team.s.get("cleanup_started"):
@@ -1641,13 +1978,21 @@ def main():
             status(team)
         else:
             try:
-                show_approvals(team.s)
+                if not team.ui:
+                    show_approvals(team.s)
                 team.execute(repairs=args.repairs if args.cmd == "resume" else None)
             except RepairLimit:
+                if team.ui:
+                    team.ui.snapshot()
                 raise
             except (Exception, KeyboardInterrupt):
+                if team.ui:
+                    team.ui.snapshot(paused=True)
                 print(f"Paused. Agents may still be running. Inspect their tabs, then use herdteam resume {team.s['id']}.", file=sys.stderr)
                 raise
+            finally:
+                if team.ui:
+                    team.ui.leave()
 
 
 if __name__ == "__main__":

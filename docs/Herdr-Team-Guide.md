@@ -363,6 +363,21 @@ herdteam resume a1b2c3d4
 
 Reports, briefs, the candidate worktree and `run.json` live under `~/.local/state/herdr-team/<run-id>/` by default. Set `HERDTEAM_HOME` to a private directory outside your repositories to relocate future runs. Keep that setting consistent when resuming.
 
+### Read the terminal dashboard
+
+In an interactive UTF-8 terminal, `run`, `demo` and `resume` update a single screen. The workflow shows the current round. The table lists each agent's role, pane and result. A wide window also shows the provider, model and repository details. **Report** means a handoff file exists and the supervisor still needs to validate it. **Passed** means the supervisor accepted a successful check or review. **Integrated** means the writer's commits are on the local candidate branch.
+
+When you use `--approve`, the supervisor leaves the live display to show the plan and ask for a decision. Provider prompts still belong to the agent's tab. A blocked agent appears with its pane and reason when available. The supervisor leaves a summary in your terminal on completion or interruption.
+
+| Command | Output |
+| --- | --- |
+| `herdteam status a1b2c3d4` | One snapshot of the latest round, including the repair limit, findings and candidate revisions. |
+| `herdteam status a1b2c3d4 --watch` | Read-only view in a second terminal. It reloads the saved run every two seconds and checks for blocked agents about every ten seconds. Ctrl+C exits this view without interrupting the supervisor. |
+| `herdteam status a1b2c3d4 --plain` | All rounds, individual commit subjects and checkout paths. |
+| `herdteam status a1b2c3d4 --ui > status.txt` | A formatted snapshot without terminal control sequences. |
+
+The dashboard uses the Python standard library. Set `NO_COLOR=1` for a monochrome layout. Redirection, CI and terminals with `TERM=dumb` default to the original log format. Use `--plain` with `run`, `demo` or `resume` to keep the full event log and JSON plan visible in any terminal.
+
 ### Extend a repair limit
 
 Round `r0` is the initial work. Repairs start at `r1`. New runs and demos allow three repairs by default. A plain resume keeps the saved limit, including on older runs. To raise the total after the first repair failed, run the following in the original desktop space or TUI workspace.

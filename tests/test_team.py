@@ -170,6 +170,7 @@ class WorkflowFixture(unittest.TestCase):
             patch.object(ht, "STATE", self.base / "runs"),
             patch.object(ht, "model_catalog", return_value={"gpt-6.3-astra", "gemini-4-neon-high"}),
             patch.object(ht, "herdr", self.agents),
+            patch.object(ht, "terminal_ui", return_value=False),
             patch.object(ht.shutil, "which", return_value="mock"),
             patch("builtins.print"),
         ]:
@@ -996,6 +997,92 @@ echo '{"web_url":"https://gitlab.com/group/sub/repo/-/issues/42","iid":42,"title
             return real(*args, **kwargs)
         with patch.object(ht, "command", fake_gh):
             self.assertEqual(ht.issue_text(self.repo, 42)["body"], "B")
+
+
+class DashboardTests(WorkflowFixture):
+    def test_status_failing_round_and_tty_fallback(self):
+        self.agents.qa = "fail-once"
+        self.args.repairs = 0
+        team = ht.launch(self.args)
+        with self.assertRaises(ht.RepairLimit):
+            team.execute()
+        saved = team.state.read_bytes()
+        args = ["herdteam", "status", team.s["id"]]
+        for is_tty, options, dashboard in [(True, [], True), (True, ["--plain"], False),
+                                           (False, [], False), (False, ["--ui"], True)]:
+            with patch.object(ht.sys, "argv", args + options), patch.object(ht, "terminal_ui", return_value=is_tty), \
+                    patch.dict(os.environ, {"NO_COLOR": "1"}), patch("builtins.print") as output:
+                ht.main()
+            text = "\n".join(" ".join(map(str, call.args)) for call in output.call_args_list)
+            self.assertNotIn("\033", text)
+            self.assertEqual("REPAIR LIMIT" in text, dashboard)
+            self.assertEqual("× QA" in text, dashboard)
+            self.assertEqual("✓ Integrated" in text, dashboard)
+            self.assertEqual("Repairs started" in text, not dashboard)
+            self.assertIn("partial-r0.md", text)
+            self.assertIn(f"herdteam resume {team.s['id']} --repairs 3", text)
+        self.assertEqual(saved, team.state.read_bytes())
+
+    def test_live_approval_and_interrupt_restore_terminal(self):
+        self.args.approve = True
+        team = ht.launch(self.args)
+        output = io.StringIO()
+        def interrupt(prompt):
+            self.assertIn("Proceed with", prompt)
+            self.assertTrue(output.getvalue().endswith("\033[?1049l"))
+            raise KeyboardInterrupt
+        with patch.object(ht.sys, "argv", ["herdteam", "resume", team.s["id"]]), \
+                patch.object(ht, "terminal_ui", return_value=True), patch.object(ht.sys, "stdout", output), \
+                patch("builtins.input", interrupt), patch("builtins.print") as printed, self.assertRaises(KeyboardInterrupt):
+            ht.main()
+        self.assertEqual(output.getvalue().count("\033[?1049h"), 1)
+        self.assertEqual(output.getvalue().count("\033[?1049l"), 1)
+        self.assertIn("api.py", str(printed.call_args_list))
+        self.assertIn("PAUSED", str(printed.call_args_list))
+        self.assertFalse(ht.existing(team.s["id"]).s["approved"])
+
+    def test_watch_interrupt_leaves_supervisor_untouched(self):
+        team = ht.launch(self.args)
+        saved = team.state.read_bytes()
+        with (team.root / "supervisor.lock").open("a") as lock, \
+                patch.object(ht.sys, "argv", ["herdteam", "status", team.s["id"], "--watch"]), \
+                patch.object(ht, "terminal_ui", return_value=True), patch.object(ht.sys, "stdout", io.StringIO()) as out, \
+                patch.object(ht.time, "sleep", side_effect=KeyboardInterrupt):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ht.main()
+        self.assertIn("Watching", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("\033[?1049l"))
+        self.assertEqual(team.state.read_bytes(), saved)
+        self.assertFalse(self.agents.calls)
+
+    def test_dashboard_bounds_and_untrusted_text(self):
+        team = ht.launch(self.args)
+        team.dispatch("r0-lead", "lead", team.s["base"], {"failure": None})
+        ui = ht.Dashboard(team)
+        job = team.s["jobs"]["r0-lead"]
+        ui.alerts = [team.attention(job, "permission")]
+        team.repo = Path("测试\x1b]0;unsafe\x07\n" + "x" * 50)
+        for width in [32, 46, 60, 80, 100, 140]:
+            frame = ui.render(width, 16)
+            self.assertNotIn("\033", frame)
+            self.assertIn("Blocked", frame)
+            self.assertLess(len(frame.splitlines()), 16)
+            self.assertTrue(all(len(line) < width for line in frame.splitlines()))
+        self.assertEqual(ht.cell("中文abc", 5), "中文…")
+        self.assertIn("permission", ui.render(120))
+
+    def test_full_live_workspace_run(self):
+        self.workspace()
+        team = self.launch_cli("run", "greet")
+        with patch.object(ht.sys, "argv", ["herdteam", "resume", team.s["id"]]), \
+                patch.object(ht, "terminal_ui", return_value=True), patch.object(ht.sys, "stdout", io.StringIO()) as out, \
+                patch("builtins.print") as printed:
+            ht.main()
+        self.assertIn("RUNNING", out.getvalue())
+        self.assertTrue(out.getvalue().endswith("\033[?1049l"))
+        self.assertIn("DRAFT READY", str(printed.call_args_list))
+        self.assertIn("web ui", str(printed.call_args_list))
+        self.assertIn("candidate", ht.existing(team.s["id"]).s)
 
 
 class DesktopTests(WorkflowFixture):

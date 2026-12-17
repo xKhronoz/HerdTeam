@@ -103,6 +103,22 @@ A plain folder selects its visible direct Git children. Inside a Git checkout, t
 
 One lead plans the work. Each writer edits one repository. QA and reviewers see the integrated checkouts side by side. Use `herdteam status RUN_ID` for the candidate commits and local drafts. See [workspace selection and delivery](docs/Herdr-Team-Guide.md#multi-repository-workspaces) for issue routing, paths and cleanup.
 
+### Follow a run
+
+In an interactive terminal, `run`, `demo` and `resume` display a live dashboard. The top row shows the run ID and any action you need to take. Follow the workflow from planning through draft delivery, check each agent's pane and verdict, and see which repositories changed.
+
+From a second terminal, replace `RUN_ID` with the eight-character ID.
+
+```sh
+herdteam status RUN_ID
+herdteam status RUN_ID --watch
+herdteam status RUN_ID --plain
+```
+
+The first command shows a snapshot. The second follows the run until delivery, repair exhaustion or Ctrl+C. Stopping the watcher leaves the supervisor running. The third lists the full history, including previous rounds and individual commits.
+
+Use `--plain` on any of these commands or on `run`, `demo` and `resume` for the original log format. Pipes and redirected output use plain text automatically. Set `NO_COLOR=1` to keep the layout without color.
+
 ### Choose how approvals work
 
 | Command | Agent approvals | Supervisor |
