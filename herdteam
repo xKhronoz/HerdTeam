@@ -23,11 +23,22 @@ STATE = Path(os.getenv("HERDTEAM_HOME", HOME / ".local/state/herdr-team")).expan
 CONFIG = Path(os.getenv("HERDTEAM_CONFIG", HERE / "team.json")).expanduser()
 WRITERS = ("backend", "frontend", "platform", "tests", "docs")
 COMMIT_SKILL = HERE / "skills/incremental-commits/SKILL.md"
-MAX_REPAIRS = 2
+DEFAULT_REPAIRS = 3
+
+
+def repair_limit(value):
+    count = int(value)
+    if count < 0:
+        raise argparse.ArgumentTypeError("repairs must be a nonnegative total")
+    return count
 
 
 class Stop(Exception):
     pass
+
+
+class RepairLimit(Stop):
+    """Exhaustion has its own recovery instructions."""
 
 
 def require(condition, message):
@@ -47,8 +58,8 @@ def git(root, *args):
     return command("git", "-C", root, *args)
 
 
-def read(path):
-    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 2_000_000,
+def read(path, *, limit=2_000_000):
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= limit,
             f"Expected a small, regular file at {path}")
     try:
         return json.loads(path.read_text())
@@ -162,7 +173,7 @@ def check_auto_support():
                 "or omit '--auto' from 'run'.")
 
 
-def flags(role, box, *, tree=None, auto=False, demo=False):
+def flags(role, box, *, tree=None, auto=False):
     model = role["selected"]
     args = ["--model", model] if model else []
     if auto:
@@ -171,10 +182,9 @@ def flags(role, box, *, tree=None, auto=False, demo=False):
         if auto:
             # This flag selects workspace-write itself and conflicts with explicit approval flags.
             args += ["--approve-for-me"]
-            if demo:
-                # Use one TOML table so dots and quotes in the path stay in the key.
-                key = json.dumps(str(tree), ensure_ascii=False)
-                args += ["-c", 'projects={' + key + '={trust_level="trusted"}}']
+            # Session-only trust for the verified launch directory, never the source.
+            key = json.dumps(str(tree), ensure_ascii=False)
+            args += ["-c", 'projects={' + key + '={trust_level="trusted"}}']
         else:
             args += ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]
         if role.get("effort") and model:
@@ -424,7 +434,11 @@ Write no other mailbox files. Finish with a short summary in this tab."""
 
 PLAN = """Discuss the request with the user in this tab when necessary. If no request was supplied,
 ask what to build. Read relevant repository files and identify baseline failures. For repairs,
-inspect the new candidate via git diff base_sha candidate_sha from your original checkout.
+inspect the new candidate via git diff base_sha candidate_sha from the supplied checkout.
+Use context.failure.groups to plan one coherent fix per root cause. A group can contain
+distinct issues at the same location. Address every note, including security findings.
+For recurring findings, inspect the previous fixes and explain in contract why the new
+approach will work. Require a focused regression check for each failure.
 Translate the objective into the minimum useful set of assignments.
 An OK plan requires at least one nonempty wave of concrete writer assignments. Checkouts
 start from committed HEAD. The supervisor cannot import, stage or commit edits from the
@@ -492,11 +506,82 @@ def guidance(role, draft_kind="pull request", workspace=False):
             "OK means a passing review with an empty findings array.")
 
 
+def finding_key(text, repositories):
+    # Keep repository prefixes. An identical filename in another repo is a different target.
+    text = re.sub(r"^(?:critical|high|medium|low|p[0-3])\s*[-:–—]\s*", "", text.strip(), flags=re.I)
+    prefixes = "|".join(re.escape(name) + "/" for name in repositories)
+    path = rf"(?:{prefixes})?[\w./-]+" if prefixes else r"[\w./-]+"
+    match = re.search(rf"({path}\.\w+):(\d+)(?:-(\d+))?", text)
+    if match:
+        return match[1], int(match[2]), int(match[3] or match[2])
+    return " ".join(text.casefold().split()), None, None
+
+
+def same_finding(a, b):
+    if a["key"] != b["key"] or a["qa"] != b["qa"]:
+        return False
+    if a["start"] is None or b["start"] is None:
+        return a["start"] is b["start"]
+    return a["start"] <= b["end"] and b["start"] <= a["end"]
+
+
+def repair_feedback(failed, history, repositories=()):
+    """Group related locations without discarding different reviewers' evidence."""
+    groups = []
+    for role, report in failed.items():
+        findings = report.get("findings") if role != "qa" else None
+        for note in findings or [report["summary"]]:
+            key, start, end = finding_key(note, repositories)
+            item = dict(key=key, start=start, end=end, qa=role == "qa", notes={})
+            matches = [g for g in groups if same_finding(item, g)]
+            if not matches:
+                groups.append(item)
+            else:
+                item = matches[0]
+                if start is not None:
+                    item["start"] = min(start, *(g["start"] for g in matches))
+                    item["end"] = max(end, *(g["end"] for g in matches))
+                for other in matches[1:]:
+                    item["notes"].update(other["notes"])
+                    groups.remove(other)
+            roles = item["notes"].setdefault(note.strip(), [])
+            if role not in roles:
+                roles.append(role)
+    for group in groups:
+        group["previous_rounds"] = [i for i, prior in enumerate(history)
+                                    if any(same_finding(group, g) for g in prior)]
+    feedback = dict(groups=groups)
+    if "qa" in failed:
+        feedback["qa"] = failed["qa"]
+    return feedback
+
+
+def blocked_reason(record):
+    """Use structured state, never terminal text, arguments or command output."""
+    status = record.get("status") or {}
+    if not isinstance(status, dict):
+        status = {"state": status}
+    details = record.get("records") or {}
+    blocked = False
+    for item in [status, record, *(details.values() if isinstance(details, dict) else details)]:
+        if not isinstance(item, dict) or item.get("state") != "blocked":
+            continue
+        blocked = True
+        kind = " ".join(str(item.get(k, "")) for k in ("kind", "reason", "type", "blocked_reason")).lower()
+        for token, label in (("trust", "workspace trust"), ("auth", "sign-in"), ("login", "sign-in"),
+                             ("permission", "permission"), ("approval", "approval"), ("question", "question")):
+            if token in kind:
+                return label
+    return "approval or question (reason unavailable)" if blocked else None
+
+
 class Team:
     def __init__(self, folder):
         self.root = Path(folder)
         self.state = self.root / "run.json"
-        self.s = read(self.state)
+        # The checkpoint includes validated reports from all previous rounds.
+        self.s = read(self.state, limit=64_000_000)
+        self.resuming = bool(self.s["jobs"])
         # Older runs always belong to a TUI workspace.
         self.runtime = self.s.get("runtime", "tui")
         require(self.runtime in {"tui", "gui"}, "Unknown Herdr runtime")
@@ -538,6 +623,12 @@ class Team:
                     f"Expected a {expected} worktree of this repository: {path}")
             if not candidate:
                 require(not git(path, "branch", "--show-current"), f"Expected a detached worktree: {path}")
+                if self.s.get("auto") is True:
+                    # A copied .git file can still point at another checkout of this repository.
+                    link = Path(git(path, "rev-parse", "--absolute-git-dir")) / "gitdir"
+                    require(link.is_file() and not link.is_symlink()
+                            and (link.parent / link.read_text().rstrip("\n")).resolve() == path / ".git",
+                            f"Unregistered agent worktree: {path}")
             if self.s.get("demo") is True:
                 require(self.repo.resolve() == self.repo and self.repo.parent == STATE / "demos"
                         and re.fullmatch(r"[a-f0-9]{8}", self.repo.name),
@@ -587,8 +678,11 @@ class Team:
                 self.submit(job)
             return
         spec = self.roles[role]
-        stem = "lead" if role == "lead" else key
-        start = self.s["base"] if role == "lead" else sha
+        # Completed rounds need no live tabs. Give a resumed repair its own candidate
+        # checkout and lead, even if the original terminal has closed or been reused.
+        reuse_lead = role == "lead" and not (self.resuming and context.get("failure"))
+        stem = "lead" if reuse_lead else key
+        start = self.s["base"] if reuse_lead else sha
         if self.repositories:
             self.s["preparing_job"] = dict(key=key, role=role, tree=str(self.root / stem), repo=target)
             self.checkpoint()
@@ -622,7 +716,7 @@ class Team:
         name = f"ht-{self.s['id']}-{stem}"
         job = dict(role=role, name=name, tree=str(tree), sha=sha, start=start, result=str(result),
                    phase="prepared", brief=str(brief_path))
-        if self.runtime == "gui" and role == "lead" and self.s.get("lead_pane"):
+        if self.runtime == "gui" and reuse_lead and self.s.get("lead_pane"):
             address = self.s["lead_pane"]
             job.update(pane=address, tab=self.s["lead_tab"], name=self.s["gui_tabs"][address])
         if target is not None:
@@ -635,7 +729,7 @@ class Team:
         if self.runtime == "gui":
             self.submit(job)
             return
-        if role == "lead" and self.s.get("lead_pane"):
+        if reuse_lead and self.s.get("lead_pane"):
             job["pane"] = self.s["lead_pane"]
             self.ready(job)
         else:
@@ -645,8 +739,7 @@ class Team:
             job["phase"] = "starting"
             self.checkpoint()
             try:
-                arguments = flags(spec, box, tree=tree, auto=self.s.get("auto") is True,
-                                  demo=self.s.get("demo") is True)
+                arguments = flags(spec, box, tree=tree, auto=self.s.get("auto") is True)
                 herdr("agent", "start", name, "--kind", spec["kind"], "--pane", job["pane"],
                       "--timeout", "90000", "--", *arguments)
             except Stop as e:
@@ -681,6 +774,7 @@ class Team:
         spec = self.roles[job["role"]]
         tree = Path(job["tree"])
         box = Path(job["brief"]).parent
+        require(tree.parent == self.root, "Unexpected launch directory")
         self.checkout(tree.name, job["start"], job.get("repo"))
         clean(tree, job.get("commit", job["start"]))
         if "pane" in job:
@@ -693,8 +787,7 @@ class Team:
         argv = [spec["kind"]]
         if spec["kind"] == "codex":
             argv.append("--no-daemon")
-        argv += flags(spec, box, tree=tree, auto=self.s.get("auto") is True,
-                      demo=self.s.get("demo") is True)
+        argv += flags(spec, box, tree=tree, auto=self.s.get("auto") is True)
         if spec["kind"] == "agy":
             argv.append("--prompt-interactive")
         # tab.new passes task as one final argv element. Never include issue content.
@@ -721,13 +814,13 @@ class Team:
         if state == "working":
             result = core("wait", address, "--timeout", "120", timeout=130)
             require(result.get("terminal") == address and result.get("reason") == "status"
-                    and result.get("ended") is True and result.get("status") in {"idle", "done", None},
+                    and result.get("ended") is True and result.get("status") in {"idle", "done", "blocked", None},
                     f"Check {job['name']} before resuming.")
             record = gui_terminal(address, self.s["workspace"], job["tab"], job["tree"])
             state = (record.get("status") or {}).get("state")
-        require(state in {None, "idle", "done"} and
-                not any(r.get("state") == "blocked" for r in record.get("records", {}).values()),
-                f"Check {job['name']} for a blocked or unfinished turn before resuming.")
+        reason = blocked_reason(record)
+        require(not reason, self.attention(job, reason))
+        require(state in {None, "idle", "done"}, f"Check {job['name']} for an unfinished turn before resuming.")
         # A recovered terminal may have the same id but contain a plain shell.
         return state == "idle" and str(Path(job["brief"]).parent) in record.get("argv", [])
 
@@ -739,8 +832,34 @@ class Team:
         if self.runtime == "gui":
             self.gui_ready(job)
             return
-        herdr("agent", "wait", job["name"], "--until", "idle", "--until", "done",
-              "--timeout", "120000", timeout=130)
+        result = herdr("agent", "wait", job["name"], "--until", "idle", "--until", "done",
+                       "--until", "blocked", "--timeout", "120000", timeout=130)
+        reason = blocked_reason(result.get("agent", result))
+        require(not reason, self.attention(job, reason))
+
+    def attention(self, job, reason):
+        provider = self.roles[job["role"]]["kind"]
+        return f"{job['name']} ({provider}, {job.get('pane', '-')}) blocked on {reason}. Check that tab."
+
+    def diagnostics(self):
+        for job in self.s["jobs"].values():
+            if "reply" in job or not job.get("pane"):
+                continue
+            try:
+                path = Path(job["result"])
+                if path.exists() and read(path).get("status") == "BLOCKED":
+                    yield f"{job['name']} reported BLOCKED. See {path}"
+                    continue
+                if self.runtime == "gui":
+                    record = gui_terminal(job["pane"], self.s["workspace"], job["tab"], job["tree"])
+                else:
+                    result = herdr("agent", "get", job["name"], timeout=3)
+                    record = result.get("agent", result)
+                reason = blocked_reason(record)
+                if reason:
+                    yield self.attention(job, reason)
+            except (Stop, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError):
+                yield f"{job['name']} · live status unavailable. Check the agent tab."
 
     def collect(self, key, assignment=None):
         while True:
@@ -765,9 +884,15 @@ class Team:
             raise Stop(f"Unconfirmed delivery to {job['name']}. Inspect that tab. If absent there, paste this once:\n{self.prompt(job)}")
         limit = time.monotonic() + 60 * self.s["minutes"]
         print(f"  Waiting for {job['name']}. Handle any questions in its tab.", flush=True)
+        next_check, previous = 0, set()
         while not path.exists():
             if time.monotonic() >= limit:
                 raise Stop(f"No report yet from {job['name']}. Check its tab. The task was not resent.")
+            if time.monotonic() >= next_check:
+                alerts = set(self.diagnostics())
+                for alert in sorted(alerts - previous):
+                    print("  " + alert, flush=True)
+                previous, next_check = alerts, time.monotonic() + 10
             time.sleep(2)
         self.ready(job)
         data = read(path)
@@ -896,7 +1021,38 @@ class Team:
         self.s["approved"].append(label)
         self.checkpoint()
 
-    def execute(self):
+    def partial_report(self, attempt, head, feedback, qa, reviews):
+        path = self.root / f"partial-r{attempt}.md"
+        retry = f"herdteam resume {self.s['id']} --repairs {max(DEFAULT_REPAIRS, attempt + 1)}"
+        lines = [f"# Run {self.s['id']} · incomplete after round {attempt}", "",
+                 "This snapshot failed verification. No delivery was approved.", "",
+                 f"Branch {self.s['branch']}", "", "## Candidate commits", ""]
+        for name, tree in self.paths(self.tree).items():
+            base, tip = revision(self.s["base"], name), revision(head, name)
+            lines.append(f"- {name or self.repo.name} · {base} → {tip} · {tree}")
+        lines += ["", "## Integrated changes", ""]
+        for job in self.s["jobs"].values():
+            for item in job.get("increments", []):
+                if item.get("integrated"):
+                    lines.append(f"- {job.get('repo', self.repo.name)} · {item['integrated']} {item['subject']}")
+        lines += ["", "## Checks and reports", ""]
+        for role, report in {"qa": qa, **reviews}.items():
+            result = self.s["jobs"][f"r{attempt}-{role}"]["result"]
+            lines.append(f"- {role} · {report['status']} · {result}")
+        lines += ["", "## Outstanding findings", ""]
+        for i, group in enumerate(feedback["groups"], 1):
+            previous = ", ".join(f"r{n}" for n in group["previous_rounds"])
+            lines += [f"### Finding {i}" + (f" · also seen in {previous}" if previous else ""), ""]
+            for note, roles in group["notes"].items():
+                lines += [", ".join(roles), "", *("    " + line for line in note.splitlines()), ""]
+        lines += ["## Continue in the original Herdr session", "", "    " + retry, ""]
+        tmp = path.with_name(path.name + "." + secrets.token_hex(5))
+        with tmp.open("x") as f:
+            f.write("\n".join(lines))
+        tmp.replace(path)
+        return path, retry
+
+    def execute(self, repairs=None):
         s = self.s
         require(inside() == (self.runtime, s["workspace"]),
                 f"Resume in the original Herdr {self.runtime.upper()} session ({s['workspace']}).")
@@ -904,16 +1060,29 @@ class Team:
             self.prepare_candidates()
         for name, path in self.paths(self.tree).items():
             self.verify_tree(path, name, candidate=True)
+        if repairs is not None:
+            require(repairs >= s["repairs"], f"Cannot reduce the saved repair limit of {s['repairs']}.")
+            if repairs > s["repairs"]:
+                last = s["jobs"].get(f"r{s['repairs']}-qa")
+                if last and "reply" in last:
+                    clean(self.tree, last["sha"])
+                print(f"Extending total repairs from {s['repairs']} to {repairs}.", flush=True)
+                s["repairs"] = repairs
+                self.checkpoint()
         print(f"Run {s['id']}  ·  {s['branch']}  ·  {self.root}", flush=True)
         head = s["base"]
         failed = None
         original = None
         security = s["security"]
         writers = set()
+        history = []
         for attempt in range(1 + s["repairs"]):
             prefix = f"r{attempt}"
             key = f"{prefix}-lead"
             instructions = {k: self.roles[k]["mission"] for k in WRITERS}
+            if failed and key not in s["jobs"]:
+                clean(self.tree, head)
+                print(f"Starting repair {attempt} of {s['repairs']}", flush=True)
             self.dispatch(key, "lead", head, dict(available_writers=instructions, original=original, failure=failed))
             plan = self.collect(key)
             if original is None:
@@ -922,9 +1091,10 @@ class Team:
                 require(all(set(original[k]) <= set(plan[k]) for k in ("acceptance", "checks")),
                         "Repair plan dropped original requirements")
             security |= plan["security"]
-            s["required"] = plan["checks"]
-            self.checkpoint()
-            print(json.dumps(plan, indent=2), flush=True)
+            if "reply" not in s["jobs"].get(prefix + "-qa", {}):
+                s["required"] = plan["checks"]
+                self.checkpoint()
+                print(json.dumps(plan, indent=2), flush=True)
             self.gate(prefix + " plan")
             for index, wave in enumerate(plan["waves"]):
                 self.gate(f"{prefix} wave {index+1}")
@@ -949,6 +1119,7 @@ class Team:
             self.dispatch(qa_key, "qa", head, dict(plan=plan))
             qa = self.collect(qa_key)
             failed = None
+            reviews = {}
             if qa["status"] == "FAIL":
                 failed = {"qa": qa}
             else:
@@ -960,7 +1131,6 @@ class Team:
                     reviewers.append("review-codex")
                 if security:
                     reviewers.append("security")
-                reviews = {}
                 for i in range(0, len(reviewers), s["parallel"]):
                     batch = reviewers[i:i+s["parallel"]]
                     for role in batch:
@@ -978,8 +1148,15 @@ class Team:
                 draft = self.collect("release")
                 self.finish(head, plan, qa, reviews, draft)
                 return
-            print("Corrections requested", json.dumps(failed, indent=2), flush=True)
-        raise Stop("Repair limit reached. No delivery produced. Inspect the failed reports and candidate.")
+            failed = repair_feedback(failed, history, self.repositories or ())
+            history.append(failed["groups"])
+            repeated = sum(bool(g["previous_rounds"]) for g in failed["groups"])
+            print(f"{prefix} · {len(failed['groups'])} finding groups, {repeated} recurring", flush=True)
+            if attempt == s["repairs"]:
+                clean(self.tree, head)
+                path, retry = self.partial_report(attempt, head, failed, qa, reviews)
+                raise RepairLimit(f"Repair limit reached ({attempt}/{s['repairs']}). No delivery produced.\n"
+                                  f"Partial report: {path}\nTo allow more repairs: {retry}")
 
     def targets(self, head):
         if not self.repositories:
@@ -1207,6 +1384,18 @@ def status(team):
     print(f"{s['id']}  {s['repo']}  {s['branch']}\n{team.root}")
     print(f"Herdr runtime: {team.runtime.upper()} · {s['workspace']}")
     show_approvals(s)
+    attempts = [int(m[1]) for key in s["jobs"] if (m := re.fullmatch(r"r(\d+)-lead", key))]
+    used = max(attempts, default=0)
+    print(f"Repairs started: {used}/{s['repairs']}")
+    if not s.get("candidate") and used == s["repairs"] and any(
+            key.startswith(f"r{used}-") and job.get("reply", {}).get("status") == "FAIL"
+            for key, job in s["jobs"].items()):
+        partial = team.root / f"partial-r{used}.md"
+        if partial.is_file():
+            print("Partial report", partial)
+        print(f"To allow more repairs: herdteam resume {s['id']} --repairs {max(DEFAULT_REPAIRS, used + 1)}")
+    for alert in team.diagnostics():
+        print(alert)
     if team.repositories:
         for name, base in s["base"].items():
             print(f"  {name}  {base[:12]}  {team.tree / name}")
@@ -1241,7 +1430,7 @@ def cleanup_plan(team):
         jobs[pending["key"]] = pending
     for key, job in jobs.items():
         tree = Path(job["tree"])
-        expected = "lead" if job["role"] == "lead" else key
+        expected = "lead" if job["role"] == "lead" and tree.name == "lead" else key
         require(tree.parent == team.root and tree.name == expected and tree != team.tree,
                 "Unexpected checkout path")
         if team.repositories and not job.get("repo") and (tree.exists() or tree.is_symlink()):
@@ -1387,7 +1576,7 @@ def main():
     demo.add_argument("--no-auto", dest="auto", action="store_false",
                       help="Use the usual provider trust and approval prompts")
     demo.add_argument("--approve", action="store_true", help="Pause before each stage")
-    demo.set_defaults(issue=None, parallel=2, repairs=1, security=False, minutes=45)
+    demo.set_defaults(issue=None, parallel=2, security=False, minutes=45)
     run = cmds.add_parser("run", allow_abbrev=False, help="Work in one Git repository or a folder of repositories",
                           description="Use the enclosing Git repository or discover visible Git repositories "
                                       "directly inside the current folder. Use --repo to select specific children.")
@@ -1400,14 +1589,19 @@ def main():
     run.add_argument("--issue", type=int, help="GitHub issue number or GitLab project issue IID on origin")
     run.add_argument("--gitlab-host", metavar="HOST", help="Trust this matching self-managed GitLab origin")
     run.add_argument("--auto", action="store_true",
-                     help="Use sandboxed automatic review and trust generated Antigravity worktrees for this run")
+                     help="Use sandboxed automatic review and session trust for verified agent checkouts")
     run.add_argument("--approve", action="store_true", help="Pause for human approval before each stage")
     run.add_argument("--security", action="store_true", help="Require a defensive security review")
     run.add_argument("--parallel", type=int, choices=range(1, 6), default=3, help="Maximum simultaneous assignments")
     run.add_argument("--minutes", type=int, default=45, help="Report wait per job before pausing")
-    run.add_argument("--repairs", type=int, choices=range(MAX_REPAIRS+1), default=1)
-    for action in ("resume", "status"):
-        cmds.add_parser(action).add_argument("id")
+    for action in (run, demo):
+        action.add_argument("--repairs", type=repair_limit, default=DEFAULT_REPAIRS, metavar="N",
+                            help=f"Total repair rounds after initial work (default {DEFAULT_REPAIRS}, 0 disables)")
+    resume = cmds.add_parser("resume", allow_abbrev=False)
+    resume.add_argument("id")
+    resume.add_argument("--repairs", type=repair_limit, metavar="N",
+                        help="Raise the saved total repair limit, including rounds already used")
+    cmds.add_parser("status").add_argument("id")
     remove = cmds.add_parser("cleanup", help="Remove clean worktrees, keeping the branch and run records")
     remove.add_argument("id")
     remove.add_argument("--dry-run", action="store_true", help="Inspect worktrees without removing them")
@@ -1448,7 +1642,9 @@ def main():
         else:
             try:
                 show_approvals(team.s)
-                team.execute()
+                team.execute(repairs=args.repairs if args.cmd == "resume" else None)
+            except RepairLimit:
+                raise
             except (Exception, KeyboardInterrupt):
                 print(f"Paused. Agents may still be running. Inspect their tabs, then use herdteam resume {team.s['id']}.", file=sys.stderr)
                 raise

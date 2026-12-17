@@ -119,7 +119,18 @@ For a trusted project, combine both switches to review the plan and each stage f
 herdteam run --auto --approve "Add a regression test and fix the date filter"
 ```
 
-Use `--auto` only with repositories you trust. Codex can still ask you to trust a real repository on first use. Antigravity receives session-only trust for each agent's generated checkout. Sign-in, provider policies and sensitive operations can still require attention. See [automatic review](docs/Herdr-Team-Guide.md#automatic-review) for details.
+Use `--auto` only with repositories you trust. HerdTeam requests session-only trust for each agent's verified checkout in Codex and Antigravity. Sign-in, provider policies and sensitive operations can still require attention. The supervisor and `herdteam status RUN_ID` identify blocked tabs and show the reason when Herdr reports it. See [automatic review](docs/Herdr-Team-Guide.md#automatic-review) for details.
+
+### Continue after a repair limit
+
+New runs allow three repairs after the initial round. Use `--repairs 0` to stop at the first failed verification. If the limit runs out, inspect `partial-rN.md` in the run directory for candidate commits, check results and unresolved findings. To continue in the original Herdr space or workspace, replace `RUN_ID` with your run ID.
+
+```sh
+herdteam status RUN_ID
+herdteam resume RUN_ID --repairs 3
+```
+
+The number is the **total** repair limit. Raising it from one to three after one repair gives the team two more attempts. A plain `resume` keeps the saved limit. [Recovery details](docs/Herdr-Team-Guide.md#extend-a-repair-limit) cover older runs and closed tabs.
 
 ### Clean up a stopped run
 

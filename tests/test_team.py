@@ -443,7 +443,7 @@ class WorkspaceTests(WorkflowFixture):
 
 
 class WorkflowTests(WorkflowFixture):
-    def check_starts(self, auto, demo):
+    def check_starts(self, auto):
         starts = [c for c in self.agents.calls if c[:2] == ("agent", "start")]
         self.assertEqual({c[4] for c in starts}, {"codex", "agy"})
         for call in starts:
@@ -463,7 +463,7 @@ class WorkflowTests(WorkflowFixture):
                     self.assertEqual(flags[flags.index("--sandbox") + 1], "workspace-write")
                 trust = [v for v in flags if v.startswith("projects=")]
                 expected = 'projects={' + json.dumps(str(tree), ensure_ascii=False) + '={trust_level="trusted"}}'
-                self.assertEqual(trust, [expected] if auto and demo else [])
+                self.assertEqual(trust, [expected] if auto else [])
                 self.assertNotIn("--trust", flags)
                 self.assertNotIn("--settings", flags)
             else:
@@ -477,19 +477,20 @@ class WorkflowTests(WorkflowFixture):
 
     def test_demo_uses_auto_for_both_providers_and_repairs(self):
         team = self.launch_cli("demo")
+        self.assertEqual(team.s["repairs"], 3)
         self.assertTrue(team.s["auto"] and team.s["demo"])
         self.assertFalse(team.s["manual"])
         self.agents.qa = "fail-once"
         with patch("builtins.input", side_effect=AssertionError("unexpected stage prompt")):
             team.execute()
         self.assertIn("r1-qa", team.s["jobs"])
-        self.check_starts(auto=True, demo=True)
+        self.check_starts(auto=True)
 
     def test_demo_no_auto_preserves_provider_defaults(self):
         team = self.launch_cli("demo", "--no-auto", "--lead", "agy")
         self.assertFalse(team.s["auto"])
         team.execute()
-        self.check_starts(auto=False, demo=True)
+        self.check_starts(auto=False)
 
     def test_project_auto_with_stage_approval_survives_resume(self):
         team = self.launch_cli("run", "--auto", "--approve", "--lead", "agy", "example")
@@ -502,7 +503,7 @@ class WorkflowTests(WorkflowFixture):
                 patch("builtins.input", return_value="y") as approve:
             ht.main()
         self.assertGreater(approve.call_count, 1)
-        self.check_starts(auto=True, demo=False)
+        self.check_starts(auto=True)
 
     def test_regular_and_legacy_runs_keep_standard_approvals(self):
         team = self.launch_cli("run", "example")
@@ -510,7 +511,7 @@ class WorkflowTests(WorkflowFixture):
         del team.s["auto"], team.s["demo"]
         team.checkpoint()
         ht.Team(team.root).execute()
-        self.check_starts(auto=False, demo=False)
+        self.check_starts(auto=False)
 
     def test_auto_rejects_unrelated_checkout_before_agent_start(self):
         team = self.launch_cli("run", "--auto", "example")
@@ -518,6 +519,14 @@ class WorkflowTests(WorkflowFixture):
         ht.git(self.repo, "clone", "--quiet", "--local", str(self.repo), str(unrelated))
         ht.git(unrelated, "checkout", "--detach")
         with self.assertRaisesRegex(ht.Stop, "detached worktree of this repository"):
+            team.execute()
+        self.assertFalse(self.agents.calls)
+
+    def test_auto_rejects_copied_git_link_before_trust(self):
+        team = self.launch_cli("run", "--auto", "example")
+        other = team.checkout("other", team.s["base"])
+        ht.shutil.copytree(other, team.root / "lead")
+        with self.assertRaisesRegex(ht.Stop, "Unregistered agent worktree"):
             team.execute()
         self.assertFalse(self.agents.calls)
 
@@ -776,6 +785,40 @@ class WorkflowTests(WorkflowFixture):
         with self.assertRaisesRegex(ht.Stop, "Repair limit"):
             team.execute()
         self.assertNotIn("release", team.s["jobs"])
+        partial = (team.root / "partial-r0.md").read_text()
+        self.assertIn("repair required", partial)
+        self.assertIn(team.s["jobs"]["r0-qa"]["sha"], partial)
+        self.assertIn("feat(greeting)", partial)
+        self.assertIn(f"resume {team.s['id']} --repairs 3", partial)
+        self.assertFalse(team.draft.exists())
+        (team.tree / "unexpected").write_text("retain")
+        with self.assertRaisesRegex(ht.Stop, "Unexpected edits"):
+            ht.Team(team.root).execute(repairs=3)
+        self.assertEqual(ht.read(team.state)["repairs"], 0)
+
+    def test_repair_budget_options(self):
+        team = self.launch_cli("run", "example")
+        self.assertEqual(team.s["repairs"], 3)
+        with self.assertRaisesRegex(ht.Stop, "Cannot reduce"):
+            team.execute(repairs=2)
+        self.assertEqual(self.launch_cli("run", "--repairs", "7", "task").s["repairs"], 7)
+        for args in [["run", "example"], ["resume", team.s["id"]]]:
+            with patch.object(ht.sys, "argv", ["herdteam", *args, "--repairs", "-1"]), \
+                    patch.object(ht.sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                ht.main()
+        self.assertEqual(ht.read(team.state)["repairs"], 3)
+
+    def test_tui_permission_diagnostic(self):
+        team = ht.launch(self.args)
+        team.dispatch("r0-lead", "lead", team.s["base"], {"failure": None})
+        record = dict(state="blocked", reason="approval for private command")
+        with patch.object(ht, "herdr", return_value={"agent": record}):
+            alert, = team.diagnostics()
+            with self.assertRaisesRegex(ht.Stop, "blocked on approval"):
+                team.ready(team.s["jobs"]["r0-lead"])
+        self.assertIn(team.s["jobs"]["r0-lead"]["name"], alert)
+        self.assertIn("blocked on approval", alert)
+        self.assertNotIn("private command", alert)
 
     def test_ownership_before_commit(self):
         team = ht.launch(self.args)
@@ -1103,6 +1146,42 @@ class DesktopTests(WorkflowFixture):
         self.assertIn("candidate", resumed.s)
         self.assertEqual(len([b for b in self.agents.briefs if b["role"] == "lead"]), 1)
 
+    def test_extend_exhausted_workspace_without_old_tabs(self):
+        self.workspace()
+        team = self.launch_cli("run", "--auto", "--repairs", "0", "greet")
+        respond = self.agents.workspace_reply
+
+        def fail_review(brief, tree, reply):
+            respond(brief, tree, reply)
+            if brief["role"] in {"review", "security"}:
+                reply.update(status="FAIL", findings=["source/api.py:1 validate input"])
+
+        with patch.object(self.agents, "workspace_reply", fail_review), self.assertRaisesRegex(ht.Stop, "0/0"):
+            team.execute()
+        old = copy.deepcopy(team.s["jobs"])
+        partial = (team.root / "partial-r0.md").read_text()
+        self.assertEqual(partial.count("validate input"), 1)
+        self.assertIn("security", partial)
+        self.assertNotIn("release", old)
+        self.terms = {"t1b": self.terms["t1b"]}
+        with patch.object(ht.sys, "argv", ["herdteam", "resume", team.s["id"], "--repairs", "3"]):
+            ht.main()
+        resumed = ht.Team(team.root)
+        jobs = resumed.s["jobs"]
+        self.assertEqual(resumed.s["repairs"], 3)
+        self.assertEqual({k: jobs[k] for k in old}, old)
+        self.assertEqual(len(self.launches), len(jobs))
+        lead = jobs["r1-lead"]
+        self.assertEqual(lead["tree"], str(team.root / "r1-lead"))
+        self.assertEqual(lead["start"], old["r0-qa"]["sha"])
+        self.assertIn("--approve-for-me", self.terms[lead["pane"]]["argv"])
+        self.assertEqual(jobs["r1-qa"]["sha"], resumed.s["candidate"])
+        self.assertEqual(jobs["r1-security"]["reply"]["status"], "OK")
+        self.assertIn("release", jobs)
+        self.assertFalse(self.sends)
+        self.assertEqual((team.root / "partial-r0.md").read_text(), partial)
+        ht.cleanup_plan(resumed)
+
     def test_blocked_or_moved_terminal_pauses_before_integration(self):
         self.next_status = "blocked"
         team = ht.launch(self.args)
@@ -1110,6 +1189,11 @@ class DesktopTests(WorkflowFixture):
             team.execute()
         self.assertEqual(len(self.launches), 1)
         term = self.terms[team.s["lead_pane"]]
+        term["status"]["reason"] = "permission"
+        with patch("builtins.print") as output:
+            ht.status(team)
+        self.assertIn("blocked on permission", str(output.call_args_list))
+        self.assertIn(team.s["jobs"]["r0-lead"]["name"], str(output.call_args_list))
         term.update(status=dict(state="idle"), cwd="/different")
         with self.assertRaisesRegex(ht.Stop, "no longer matches"):
             ht.Team(team.root).execute()
@@ -1147,6 +1231,35 @@ class DesktopTests(WorkflowFixture):
 
 
 class Validation(unittest.TestCase):
+    def test_grouping_handles_overlapping_ranges_and_repository_names_with_spaces(self):
+        notes = ["web ui/test.py:1-3 A", "web ui/test.py:6 B", "web ui/test.py:3-7 C", "ui/test.py:1 D"]
+        failed = {"review": {"findings": notes}}
+        groups = ht.repair_feedback(failed, [], ["web ui", "ui"])["groups"]
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(set(groups[0]["notes"]), set(notes[:3]))
+        self.assertEqual((groups[0]["start"], groups[0]["end"]), (1, 7))
+
+    def test_permission_diagnostic_uses_structured_details(self):
+        self.assertEqual(ht.blocked_reason({"status": {"state": "blocked"}, "records": {
+            "provider": {"state": "blocked", "type": "workspace_trust"}}}), "workspace trust")
+        self.assertIsNone(ht.blocked_reason({"state": "idle", "argv": ["blocked", "permission"]}))
+
+    def test_grouped_findings_preserve_evidence_and_flag_recurrence(self):
+        note = "api/main.py:12-14 missing bounds check"
+        related = "High: api/main.py:13 validate the size"
+        other = "web/main.py:13 validate the size"
+        failed = {"review": {"findings": [note, other]}, "security": {"findings": [note, related]}}
+        groups = ht.repair_feedback(failed, [])["groups"]
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["notes"], {note: ["review", "security"], related: ["security"]})
+        self.assertEqual(groups[1]["notes"], {other: ["review"]})
+        again = ht.repair_feedback({"review": {"findings": [related]}}, [groups])
+        self.assertEqual(again["groups"][0]["previous_rounds"], [0])
+        failed = {"qa": {"summary": "Smoke test failed", "results": [{"exit": 1}]}}
+        qa = ht.repair_feedback(failed, [groups])
+        self.assertEqual(qa["qa"], failed["qa"])
+        self.assertEqual(ht.repair_feedback(failed, [groups, qa["groups"]])["groups"][0]["previous_rounds"], [1])
+
     def test_model_flag_does_not_count_as_mode_support(self):
         help_results = [argparse.Namespace(returncode=0, stdout=flags) for flags in
                         ("--approve-for-me --config", "--model --settings --sandbox")]
@@ -1156,7 +1269,7 @@ class Validation(unittest.TestCase):
     def test_auto_keeps_model_effort_and_escapes_worktree_path(self):
         role = ht.route(ht.read(ht.CONFIG), {"gpt-6.3-astra"})["lead"]
         tree = Path('/tmp/James "quoted".项目/lead')
-        args = ht.flags(role, Path("/tmp/mail"), tree=tree, auto=True, demo=True)
+        args = ht.flags(role, Path("/tmp/mail"), tree=tree, auto=True)
         self.assertEqual(args[:2], ["--model", "gpt-6.3-astra"])
         self.assertIn('model_reasoning_effort="high"', args)
         self.assertIn('projects={' + json.dumps(str(tree), ensure_ascii=False) + '={trust_level="trusted"}}', args)
