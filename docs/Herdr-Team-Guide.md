@@ -400,6 +400,10 @@ During a report wait, press Enter and type `/help` to see commands available the
 
 ### Session prompt
 
+Use **↑** to recall an earlier command and **↓** to move forward to your unfinished input. Edit the line before pressing Enter. The session prompt and the supervisor prompt during report collection share the last 100 inputs for that session. Returning to the picker and reopening the same session preserves recall until you exit HerdTeam. Other sessions and confirmation prompts have separate input. HerdTeam keeps command recall in memory and never writes a shell history file.
+
+This uses Python’s standard `readline` module, including macOS libedit. Redirected input and Python builds without that module use plain input. Use `/history` for the persistent record of runs and verified commits.
+
 Use `/status`, `/status --plain`, `/history`, `/repos`, `/agents`, `/agents JOB_ID`, `/permissions`, `/watch` or `/help`. Use `/rename NAME`, `/resume` or `/resume 4` to change the name, resume work or raise the existing repair total. Enter a new task directly or use `/continue TASK` after successful delivery. `/back` or `/quit` leaves the prompt.
 
 While waiting for an agent report, press Enter for inspection, queue edits or steering. Agents can keep working. Use `/agents JOB_ID` for the provider, model, pane, paths and available summary. Empty input returns to the dashboard. Use a second terminal with `herdteam open SESSION_ID` to leave report collection running. Provider approvals stay in their original panes.

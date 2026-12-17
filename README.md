@@ -109,6 +109,8 @@ Type `herdteam` in an interactive terminal to open the session manager. Use the 
 
 Press **?** on the home screen for the keyboard reference. Open a session to see suggested actions for its current state. Use `/help` for topics, `/help queue` for queue commands or `/help queue move` for an example. See the [supervisor help guide](docs/Herdr-Team-Guide.md#find-a-supervisor-command).
 
+On the home screen, **X** cleans a run and **D** moves a cleaned session to trash. Both require confirmation. Inside a session, use **↑** and **↓** to recall and edit recent commands. Press Enter to submit.
+
 ```sh
 herdteam run --name "Order API" "Add a CSV export"
 herdteam list --here

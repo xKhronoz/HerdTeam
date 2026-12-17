@@ -1,8 +1,17 @@
 """Supervisor output and navigation, with no live providers."""
 from contextlib import redirect_stdout
+import fcntl
+import importlib.util
 import io
 import os
 import re
+import select
+import struct
+import subprocess
+import sys
+import termios
+import time
+import unittest
 from unittest.mock import patch
 
 from test_team import ht, WorkflowFixture
@@ -99,10 +108,16 @@ class SupervisorHelpTests(WorkflowFixture):
             frame = ht.home_frame(rows, 41, "", None, False, width, height)
             self.assertIn("›  00000029", frame)
             self.assertIn("? Keys", frame)
+            self.assertIn("X Clean run", frame)
+            self.assertIn("D Delete session", frame)
             self.assertIn("completed", frame)
             self.assertNotIn("\033", frame)
             self.assertLess(len(frame.splitlines()), height)
             self.assertTrue(all(len(line) < width for line in frame.splitlines()))
+        smallest = ht.home_frame(rows, 41, "", None, False, 25, 7)
+        self.assertIn("X Clean  D Delete", smallest)
+        self.assertIn("00000029", smallest)
+        self.assertLess(len(smallest.splitlines()), 7)
         with patch.object(ht, "home_key", side_effect=["?", "q"]), patch("builtins.input", return_value=""), \
                 patch("builtins.print") as out, redirect_stdout(io.StringIO()):
             ht.home()
@@ -132,3 +147,73 @@ class SupervisorHelpTests(WorkflowFixture):
         self.assertIn("five repairs in total", str(out.call_args_list))
         self.assertIn("Unknown command", str(out.call_args_list))
         self.assertFalse(self.agents.calls)
+
+    @unittest.skipUnless(importlib.util.find_spec("readline"), "Python built without terminal editing")
+    def test_terminal_arrows_recall_edit_restore_draft_and_skip_confirmations(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 96, 0, 0))
+        env = dict(os.environ, TERM="xterm-256color", HERDTEAM_HOME=str(ht.STATE),
+                   HOME=str(self.base), INPUTRC=os.devnull, COLUMNS="96")
+        proc = subprocess.Popen([sys.executable, "-B", ht.__file__, "open", self.sid, "--plain"],
+                                env=env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        self.addCleanup(proc.wait, 5)
+        self.addCleanup(proc.kill)
+
+        def exchange(keys=b"", until=b"paused > "):
+            if keys:
+                os.write(master, keys)
+            output = b""
+            deadline = time.monotonic() + 5
+            while until not in output:
+                if time.monotonic() > deadline:
+                    self.fail(f"Expected {until!r} in {output!r}")
+                if select.select([master], [], [], .1)[0]:
+                    output += os.read(master, 8192)
+            return output
+
+        up, down = b"\x1b[A", b"\x1b[B"
+        exchange()
+        self.assertIn(b"Browse by topic", exchange(b"/help\r"))
+        self.assertIn(b"Schedule and reorder", exchange(up + b" queue\r"))
+        self.assertIn(b"Browse by topic", exchange(up + up + b"\r"))
+        self.assertIn(b"five repairs in total", exchange(b"/help resume" + up + down + b"\r"))
+        exchange(b"/cleanup\r", b"to continue: ")
+        self.assertIn(b"Cancelled", exchange(b"wrong-answer\r"))
+        self.assertIn(b"Preview only", exchange(up + b" --dry-run\r"))
+        self.assertTrue(self.team.tree.exists())
+        exchange(b"/back\r", b"\r\n")
+        self.assertEqual(proc.wait(5), 0)
+
+    def test_command_history_is_bounded_isolated_and_shared_with_wait_prompt(self):
+        other = ht.launch(self.args)
+        with patch.dict(ht._command_history, {}, clear=True), \
+                patch.object(ht.sys.stdin, "isatty", return_value=True), \
+                patch.object(ht.sys.stdout, "isatty", return_value=True), \
+                patch.dict(sys.modules, readline=unittest.mock.Mock()) as modules:
+            editor = modules["readline"]
+            self.team.ui = ht.Dashboard(self.team)
+            with patch("builtins.input", side_effect=["/agents", "/agents", "/back"]):
+                ht.inspect_waiting(self.team)
+            self.assertEqual(list(ht._command_history[self.sid]), ["/agents"])
+            editor.reset_mock()
+            with patch("builtins.input", return_value="/help"):
+                ht.command_input(other)
+            editor.add_history.assert_not_called()
+            editor.reset_mock()
+            with patch("builtins.input", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                ht.command_input(self.team)
+            editor.add_history.assert_called_once_with("/agents")
+            self.assertEqual(editor.clear_history.call_count, 2)
+            with patch("builtins.input", side_effect=[f"/help {i}" for i in range(101)]):
+                for _ in range(101):
+                    ht.command_input(self.team)
+            self.assertEqual(len(ht._command_history[self.sid]), 100)
+            self.assertEqual(ht._command_history[self.sid][0], "/help 1")
+
+    def test_piped_input_keeps_plain_behavior(self):
+        with patch.object(ht.sys.stdin, "isatty", return_value=False), \
+                patch("builtins.input", return_value=" /history "), patch.dict(ht._command_history, {}, clear=True):
+            self.assertEqual(ht.command_input(self.team), "/history")
+            self.assertFalse(ht._command_history)

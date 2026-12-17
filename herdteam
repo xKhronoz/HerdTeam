@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import contextlib
 import fcntl
 import json
@@ -2834,7 +2835,10 @@ def show_help(team, query="", *, ui=False, waiting=False, intro=False):
         section("While agents work" if waiting else "Suggested actions", actions)
         if intro:
             print()
-            note("/help  Browse commands    /back  Return" if width >= 40 else "/help  Browse commands")
+            hints = "/help  Browse commands    /back  Return" if width >= 40 else "/help  Browse commands"
+            if ui and width >= 60:
+                hints += "    ↑↓  Recall input"
+            note(hints)
         else:
             section("Browse by topic", [("/help " + key, title) for key, (title, _) in topics.items()])
             print()
@@ -2885,12 +2889,43 @@ def control_command(team, cmd, arg):
     return True
 
 
+# Keep recent input in memory across visits from the picker, isolated by session.
+# The provider and approval prompts must never see or populate this history.
+_command_history = {}
+
+
+def command_input(team, prompt=""):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return input(prompt).strip()
+    try:
+        import readline
+    except ImportError:  # Some minimal Python installations omit the extension.
+        return input(prompt).strip()
+
+    sid = team.s.get("session_id", team.s["id"])
+    recent = _command_history.setdefault(sid, deque(maxlen=100))
+    # Python's editor is process-wide. Enable recall only while reading a
+    # supervisor command, even if the user interrupts the prompt with Ctrl+C.
+    readline.set_auto_history(False)
+    readline.clear_history()
+    try:
+        for entry in recent:
+            readline.add_history(entry)
+        line = input(prompt).strip()
+    finally:
+        readline.clear_history()
+    if (line and line.isprintable() and line not in {"/back", "/exit", "/quit"}
+            and (not recent or recent[-1] != line)):
+        recent.append(line)
+    return line
+
+
 def inspect_waiting(team):
     """Accept controls without sharing a provider approval prompt."""
     team.ui.leave()
     show_help(team, ui=True, waiting=True, intro=True)
     # The operator can type a command directly or press Enter to see the choices.
-    line = input().strip()
+    line = command_input(team)
     while True:
         if line:
             cmd, _, arg = line.partition(" ")
@@ -2906,7 +2941,7 @@ def inspect_waiting(team):
                     print("Inspection only for run commands. Use /steer for corrections or /next for later.")
             except (Stop, OSError, ValueError, KeyError) as error:
                 print(display_text(error))
-        line = input("Supervisor > ").strip()
+        line = command_input(team, "Supervisor > ")
         if not line:
             return
 
@@ -2929,7 +2964,7 @@ def session_console(identifier, ui):
             suffix = f" · {rid} · {run_status(team)} > "
             space = shutil.get_terminal_size().columns - len(suffix) - 16
             prompt = cell(session.name, space, pad=False) + suffix if space >= 6 else f"{rid} > "
-            line = input(prompt).strip()
+            line = command_input(team, prompt)
             if not line:
                 continue
             cmd, _, arg = line.partition(" ")
@@ -3055,6 +3090,8 @@ def home_frame(rows, selected, query, state, local, columns, height):
         footer.insert(0, "")
     if width >= 71 and height >= 14:
         footer += ["N New        R Resume      C Continue  T Tasks     A Rename"]
+    if rows:
+        footer.append("X Clean run  D Delete session" if width >= 29 else "X Clean  D Delete")
     page = max(1, height - len(lines) - len(footer) - 1)
     first = selected // page * page
     for pos, row in enumerate(rows[first:first+page], first):
