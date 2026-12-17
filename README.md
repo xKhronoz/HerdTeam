@@ -117,7 +117,19 @@ herdteam continue SESSION_ID "Support an optional date range"
 
 Replace `SESSION_ID` with the first run's eight-character ID. Older runs work without migration. Enter a new task in the session prompt after a successful delivery. Each follow-up gets a separate branch per repository, fresh tabs, a new repair budget and its own verification. It starts from the last verified commits, even if the source branches have moved.
 
-During a report wait, press Enter to inspect the run. Use `/agents`, `/permissions` or `/status` and press Enter at the inspection prompt to return. Resolve permissions in the provider's own tab. You can also run `herdteam open SESSION_ID` in another terminal. See [session management](docs/Herdr-Team-Guide.md#manage-a-session) for all commands and recovery rules.
+During a report wait, press Enter to inspect or steer the run. Use `/agents`, `/permissions` or `/status` and press Enter again to return. Resolve permissions in the provider's own tab. You can also run `herdteam open SESSION_ID` in another terminal.
+
+### Queue a feature or change the current task
+
+| In the session prompt | What happens |
+| --- | --- |
+| `/next Add a monthly export` | Queue a separate task. The active supervisor starts it after verification. |
+| `/queue` · `/queue move TASK_ID 1` | List tasks or move one to the front. Use `/queue run` to start an idle queue. |
+| `/steer Use UTC for all timestamps` | Preview the impact, confirm a new revision and review the revised plan before writers start. |
+| `/pause` · `/resume` | Hold work at a checkpoint or resume it. |
+| `/stop` · `/restart` | Stop new dispatch until an explicit restart. Existing agents may keep working. |
+
+Steering starts over from the current task's pinned baseline and reruns verification. Old tabs, branches and handoffs stay separate. A blocker or failed verification holds later tasks. See [queue and steering](docs/Herdr-Team-Guide.md#queue-and-steering) for editing, cancellation and recovery.
 
 ### Follow a run
 
@@ -174,6 +186,8 @@ herdteam cleanup RUN_ID
 ```
 
 For a finished run, type the ID when prompted. For an unfinished run, type `abandon RUN_ID` only if you're done with it. Cleanup removes clean worktrees and keeps the branch and run records. To continue working instead, use [resume](docs/Herdr-Team-Guide.md#inspect-resume-and-clean-up) before closing your agents.
+
+In the session manager, press **X** to choose a run to clean or **D** to move an entirely cleaned session to local trash. The prompt also accepts `/cleanup RUN_ID --dry-run` and `/delete --dry-run`. Deletion requires typing `delete SESSION_ID` and keeps all Git branches.
 
 ### GitHub and GitLab
 

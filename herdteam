@@ -687,7 +687,11 @@ class Dashboard:
         def rule(title):
             add(f"── {title} ".ljust(width, "─"), "2")
 
-        if done:
+        data = read_controls(team)
+        hold = dispatch_state(team, data)
+        if hold:
+            badge, tone = hold.upper(), "1;33"
+        elif done:
             badge, tone = "DRAFT READY", "1;32"
         elif s.get("cleanup_started"):
             badge, tone = "CLEANUP", "1;33"
@@ -718,6 +722,10 @@ class Dashboard:
         failures = {j["role"]: j["reply"] for j in current if j.get("reply", {}).get("status") == "FAIL"}
         findings = sum(len(r["findings"]) for role, r in failures.items() if role != "qa")
         stats = [f"Repairs {used}/{s['repairs']}", count(len(team.sources), "repo"), count(commits, "commit")]
+        if s.get("revision"):
+            stats.append(f"Revision {s['revision']}")
+        if pending(data):
+            stats.append(f"{len(pending(data))} queued")
         if findings:
             stats.append(count(findings, "finding"))
             if not live and not compact:
@@ -811,7 +819,7 @@ class Dashboard:
             elapsed = int(time.monotonic() - self.started)
             hint = "Watching  ·  Ctrl+C stops this view" if watching else "Ctrl+C pauses the supervisor"
             if not watching and getattr(team, "waiting", False) and sys.stdin.isatty():
-                hint = "Enter to inspect  ·  " + hint
+                hint = "Enter to inspect or steer  ·  " + hint
             lines = lines[:max(0, height - 2)]
             add(f"{elapsed // 60:02}:{elapsed % 60:02}   {hint}", "2")
         else:
@@ -944,18 +952,22 @@ class Team:
 
     def dispatch(self, key, role, sha, context):
         # A checkpoint prevents a resumed run from submitting a prompt twice.
+        check_controls(self)
         jobs = self.s["jobs"]
         target = context["assignment"].get("repo") if role in WRITERS else None
         sha = revision(sha, target)
         if key in jobs:
             require(jobs[key]["sha"] == sha and jobs[key].get("repo") == target, f"Changed input for {key}")
             job = jobs[key]
-            if self.runtime == "gui" and job["phase"] in {"prepared", "continuing"}:
+            if job.get("phase") == "held":
+                self.submit(job)
+            elif self.runtime == "gui" and job["phase"] in {"prepared", "continuing"}:
                 self.submit(job)
             elif job["phase"] in {"starting", "continuing"}:
                 self.ready(job)
                 self.submit(job)
             return
+        self.s["stage"] = job_stage(role)
         spec = self.roles[role]
         # Completed rounds need no live tabs. Give a resumed repair its own candidate
         # checkout and lead, even if the original terminal has closed or been reused.
@@ -989,7 +1001,13 @@ class Team:
                                                                "summary": "factual summary", **schema})
         if role in WRITERS:
             brief["commit_skill"] = COMMIT_SKILL.read_text()
-        if role == "lead" and self.s.get("parent_run"):
+        if self.s.get("steering_id"):
+            brief["revision"] = self.s["revision"]
+            brief["instructions"] += (" Apply the latest operator correction in the request. Replan and verify "
+                                      "from the pinned baseline. Old results are invalid. Permissions are unchanged.")
+            if role == "lead":
+                brief["superseded_plan"] = self.s.get("previous_plan", {})
+        elif role == "lead" and self.s.get("parent_run"):
             brief["previous_run"] = dict(id=self.s["parent_run"], verified=self.s["base"],
                                          plan=self.s.get("previous_plan", {}))
             brief["instructions"] += (" This is a new request on a verified baseline. Treat previous_run as "
@@ -1033,14 +1051,26 @@ class Team:
                 self.ready(job)
         self.submit(job)
 
+    def claim_prompt(self, job):
+        # Mark delivery uncertain before calling the provider. A stop ordered
+        # after this transaction only affects subsequent prompts.
+        with controls(self.s["id"], self.s["id"]) as (_, data):
+            try:
+                check_controls(self, data)
+            except (Stop, Redirect):
+                job["phase"] = "held"
+                self.checkpoint()
+                raise
+            job["phase"] = "submitting"
+            self.checkpoint()
+
     def submit(self, job):
         if self.runtime == "gui":
             self.submit_gui(job)
         else:
             if job["role"] == "lead":
                 self.s["lead_pane"] = job["pane"]
-            job["phase"] = "submitting"
-            self.checkpoint()
+            self.claim_prompt(job)
             herdr("agent", "prompt", job["name"], self.prompt(job))
         job["phase"] = "sent"
         self.checkpoint()
@@ -1048,8 +1078,7 @@ class Team:
     def submit_gui(self, job):
         """Give a new agent its first task at launch. Guard every follow-up send."""
         if "pane" in job and self.gui_ready(job):
-            job["phase"] = "submitting"
-            self.checkpoint()
+            self.claim_prompt(job)
             sent = core("send", "--if", "idle", job["pane"], self.prompt(job), timeout=100)
             require(sent.get("started") is not False,
                     f"Check delivery in {job['name']} before resuming. The task was not resent.")
@@ -1077,8 +1106,7 @@ class Team:
         # tab.new passes task as one final argv element. Never include issue content.
         params = dict(space=self.s["workspace"], name=job["name"], folder=str(tree),
                       focus=False, argv=argv, task=self.prompt(job))
-        job["phase"] = "submitting"
-        self.checkpoint()
+        self.claim_prompt(job)
         created = json.loads(command("herdr-app", "do", "tab.new", json.dumps(params), timeout=55))
         require(created.get("space") == self.s["workspace"] and nonempty(created.get("tab"))
                 and nonempty(created.get("terminal")), f"Check the new Herdr tab for {job['name']}.")
@@ -1171,6 +1199,7 @@ class Team:
         self.note(f"  Waiting for {job['name']}. Handle any questions in its tab.")
         next_check, previous = 0, set()
         while not path.exists():
+            check_controls(self)
             if time.monotonic() >= limit:
                 raise Stop(f"No report yet from {job['name']}. Check its tab. The task was not resent.")
             if time.monotonic() >= next_check:
@@ -1196,6 +1225,7 @@ class Team:
             else:
                 time.sleep(2)
         self.waiting = False
+        check_controls(self)
         self.s.pop("agent_blocked", None)
         if self.ui:
             self.ui.alerts = []
@@ -1275,6 +1305,9 @@ class Team:
         self.submit(job)
 
     def integrate(self, key, job, base, head):
+        check_controls(self)
+        if not self.s["jobs"][key].get("integrated"):
+            self.s["stage"] = "integration"
         name = job.get("repo")
         result = self.integrate_one(key, job, name, revision(base, name), revision(head, name))
         if name is None:
@@ -1322,7 +1355,8 @@ class Team:
         return result
 
     def gate(self, label):
-        if not self.s["manual"] or label in self.s["approved"]:
+        check_controls(self)
+        if not self.needs_approval(label) or label in self.s["approved"]:
             return
         if self.ui:
             self.ui.leave()
@@ -1330,6 +1364,9 @@ class Team:
         require(input(f"Proceed with {label}? [y/N] ").strip().lower() in {"yes", "y"}, "Paused by operator")
         self.s["approved"].append(label)
         self.checkpoint()
+
+    def needs_approval(self, label):
+        return self.s["manual"] or (self.s.get("steering_id") and label == "r0 plan")
 
     def partial_report(self, attempt, head, feedback, qa, reviews):
         path = self.root / f"partial-r{attempt}.md"
@@ -1406,7 +1443,7 @@ class Team:
                 self.checkpoint()
                 if not self.ui:
                     print(json.dumps(plan, indent=2), flush=True)
-                elif s["manual"]:
+                elif self.needs_approval(prefix + " plan"):
                     self.ui.show_plan(plan, prefix)
             self.gate(prefix + " plan")
             for index, wave in enumerate(plan["waves"]):
@@ -1495,11 +1532,15 @@ class Team:
             if name in targets:
                 require(commit != base and changes(tree, base, commit), "Empty candidate")
                 git(tree, "diff", "--check", base, commit)
-        for name, path in targets.items():
-            report = draft["drafts"][name] if self.repositories else draft
-            self.write_draft(path, name, revision(head, name), report, qa, reviews)
-        s["candidate"] = head
-        self.checkpoint()
+        # Serialize the decision to deliver against approvals from other terminals.
+        with controls(s["id"], s["id"]) as (session, data):
+            check_controls(self, data)
+            for name, path in targets.items():
+                report = draft["drafts"][name] if self.repositories else draft
+                self.write_draft(path, name, revision(head, name), report, qa, reviews)
+            s["candidate"] = head
+            self.checkpoint()
+            session.latest = self
         if self.ui:
             self.ui.show_drafts(targets)
             return
@@ -1737,12 +1778,240 @@ def running(root):
     return False
 
 
+class Redirect(Exception):
+    """The supervisor must switch to a separately recorded revision."""
+
+
+def control_path(team):
+    sid = team.s.get("session_id", team.s["id"])
+    require(valid_id(sid), "Invalid session ID")
+    return STATE / sid / "control.json"
+
+
+def read_controls(team):
+    path = control_path(team)
+    if not path.exists() and not path.is_symlink():
+        return dict(version=1, tasks=[], requests=[])
+    data = read(path, limit=16_000_000)
+    require(data.get("version") == 1, "Unknown controls version")
+    return data
+
+
+def pending(data):
+    return [task for task in data["tasks"] if task["status"] == "pending"]
+
+
+def proposal(data):
+    return next((item for item in reversed(data["requests"]) if item["status"] in {"received", "accepted"}), None)
+
+
+def dispatch_state(team, data):
+    rid = team.s["id"]
+    if data.get("held_run") == rid:
+        return "stopped" if data["hold"] == "stop" else "paused"
+    if proposal(data) and proposal(data)["run"] == rid:
+        return "steering"
+    if any(r["run"] == rid and r.get("child") for r in data["requests"]):
+        return "superseded"
+    return None
+
+
+def find_item(items, token):
+    match = next((item for item in items if item["id"] == token), None)
+    require(match, f"Missing session record for {token}. Check control.json before resuming.")
+    return match
+
+
+def reconcile(team, data):
+    # Registration in session.json is the commit point. Recover a lost control
+    # write after either registering a child or recording its verified candidate.
+    s = team.s
+    if s.get("queue_task"):
+        task = find_item(data["tasks"], s["queue_task"])
+        status = "done" if s.get("candidate") else "abandoned" if s.get("cleaned") else "running"
+        task.update(status=status, run=s["id"])
+    if s.get("steering_id"):
+        item = find_item(data["requests"], s["steering_id"])
+        for earlier in data["requests"]:
+            if earlier.get("child") == item["run"]:
+                earlier["status"] = "superseded"
+        status = "verified" if s.get("candidate") else "abandoned" if s.get("cleaned") else "applied"
+        item.update(status=status, child=s["id"])
+
+
+@contextlib.contextmanager
+def controls(identifier, expected=None):
+    """Short session transaction, also available to a second terminal during agent waits."""
+    before = Session(identifier)
+    path = before.first.root / "control.lock"
+    require(not path.is_symlink(), "Unsafe control lock")
+    with path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        session = Session(before.id)
+        latest = session.latest
+        require(identifier in {session.id, latest.s["id"]} and expected in {None, latest.s["id"]},
+                "Session advanced. Inspect history and retry.")
+        data = read_controls(latest)
+        original = json.dumps(data)
+        reconcile(latest, data)
+        yield session, data
+        reconcile(session.latest, data)
+        encoded = json.dumps(data)
+        if encoded != original:
+            require(len(json.dumps(data, indent=2).encode()) < 16_000_000, "Session control storage full")
+            save(control_path(latest), data)
+
+
+def instruction(value):
+    require(nonempty(value) and len(value) <= 16000, "Enter a task of 1–16000 characters.")
+    return value.strip()
+
+
+def queue_command(identifier, action, arg="", expected=None):
+    with controls(identifier, expected) as (session, data):
+        s = session.latest.s
+        tasks = data["tasks"]
+        waiting = pending(data)
+        if action == "list":
+            require(not arg, "Use /queue to list tasks.")
+            for task in tasks:
+                position = waiting.index(task) + 1 if task in waiting else "-"
+                print(f"{position:>3}  {task['id']}  {task['status']:10}  {task.get('run', '        ')}  "
+                      f"{display_text(task['prompt'])}")
+            if not tasks:
+                print("Queue is empty.")
+            return
+        require(not s.get("cleaned") and not s.get("cleanup_started"), "Session has been cleaned.")
+        if action == "add":
+            task = dict(id=secrets.token_hex(4), prompt=instruction(arg), status="pending")
+            require(all(t["id"] != task["id"] for t in tasks), "Duplicate task ID. Retry.")
+            tasks.append(task)
+        else:
+            require(action in {"edit", "move", "cancel"}, "Use queue list, add, edit, move, cancel or run.")
+            tid, _, value = arg.partition(" ")
+            task = next((t for t in waiting if t["id"] == tid), None)
+            require(task, "Choose a pending task ID from /queue.")
+            if action == "edit":
+                task["prompt"] = instruction(value)
+            elif action == "move":
+                require(value.isdecimal() and 1 <= int(value) <= len(waiting), "Choose a pending position from 1.")
+                waiting.remove(task)
+                waiting.insert(int(value)-1, task)
+                ordered = iter(waiting)
+                data["tasks"] = [next(ordered) if t["status"] == "pending" else t for t in tasks]
+            else:
+                require(not value, "Use queue cancel TASK_ID.")
+                task["status"] = "cancelled"
+    print(f"Queue · {task['id']} · {task['status']} · {display_text(task['prompt'])}")
+    return task["id"]
+
+
+def job_stage(role):
+    if role in WRITERS:
+        return "writing"
+    return {"lead": "planning", "qa": "verification", "release": "delivery"}.get(role, "review")
+
+
+def impact(team):
+    s = team.s
+    last = next(reversed(s["jobs"].values()), {})
+    stage = s.get("stage", job_stage(last.get("role", "lead")))
+    return dict(run=s["id"], revision=s.get("revision", 0), stage=stage,
+                jobs=list(s["jobs"]), repositories=[p.name for p in team.sources.values()],
+                checks=s.get("required", []), manual=s["manual"], auto=s.get("auto", False),
+                base=s["base"], security=s.get("security", False) or any(
+                    j.get("reply", {}).get("security") for j in s["jobs"].values() if j["role"] == "lead"))
+
+
+def show_impact(item):
+    print(f"{item['id']} · {item['status']} · {item['run']} · revision {item['revision']} · {item['stage']}")
+    print(display_text(f"{item['intent']} · {item['text']}"))
+    for field in ("jobs", "repositories", "checks"):
+        print(field.title(), display_text(", ".join(item[field]) or "none recorded"))
+    print("All assignments and evidence will be replaced. Existing agents may keep working in old tabs.")
+    print("Rerun QA, review and draft checks. Security review", "required." if item["security"] else "as planned.")
+    print("Replan from", item["base"], "and confirm the new plan before writing.")
+    show_approvals(item)
+
+
+def decide(identifier, token, accept):
+    with controls(identifier) as (session, data):
+        item = proposal(data)
+        require(item and item["id"] == token and (not accept or item["status"] == "received"),
+                "No matching open proposal.")
+        if accept:
+            current = impact(session.latest)
+            require(not session.latest.s.get("candidate") and all(item[k] == v for k, v in current.items()),
+                    "Stale proposal. Withdraw and preview again.")
+        item.update(status="accepted" if accept else "withdrawn", decided_at=int(time.time()))
+    print(f"{token} · {item['status']}. If paused, use herdteam resume {session.id}.")
+
+
+def steering(identifier, action, arg="", expected=None):
+    with controls(identifier, expected) as (session, data):
+        team = session.latest
+        s = team.s
+        if action == "steering":
+            print("Dispatch", data.get("hold", "enabled"))
+            for item in data["requests"]:
+                print(display_text(f"{item['id']} · {item['run']} · v{item['revision']} · {item['stage']} · "
+                                   f"{item['intent']} · {item['status']} · {item.get('child', '')} · {item['text']}"))
+            if proposal(data):
+                show_impact(proposal(data))
+            return
+        require(not s.get("cleaned") and not s.get("cleanup_started"), "Cleanup already started.")
+        if action in {"pause", "stop"}:
+            require(not arg, "Pause and stop take no arguments.")
+            require(not s.get("candidate") or pending(data), "Nothing left to pause.")
+            require(data.get("hold") != "stop", "Stopped. Use restart to enable dispatch.")
+            data["hold"] = action
+            data["held_run"] = s["id"]
+            live = [job["name"] for job in s["jobs"].values() if "reply" not in job]
+            print("Dispatch on hold. Existing tabs may keep working.", *live)
+            return
+        require(not s.get("candidate"), "Already verified. Use /next for follow-up work.")
+        require(not proposal(data), "Review /steering first. Only one proposal can be open.")
+        item = dict(impact(team), id=secrets.token_hex(4), intent=action, text=instruction(arg),
+                    status="received", session=session.id, actor="operator", received_at=int(time.time()))
+        require(all(r["id"] != item["id"] for r in data["requests"]), "Duplicate steering ID. Retry.")
+        data["requests"].append(item)
+    show_impact(item)
+    token = item["id"]
+    print(f"To withdraw later use herdteam withdraw {session.id} {token}.")
+    answer = input(f"Type 'apply {token}' to accept or Enter to withdraw > ").strip()
+    decide(session.id, token, answer == "apply " + token)
+
+
+def check_controls(team, data=None):
+    if data is None:
+        data = read_controls(team)
+        # Give an operator in another terminal time to read the preview. Never
+        # wait inside the transactions that claim prompts or finalize drafts.
+        item = proposal(data)
+        if item and item["status"] == "received" and not data.get("hold"):
+            team.note(f"Steering {item['id']} awaiting a decision. Use /steering in another terminal.")
+            deadline = time.monotonic() + 60
+            while item and item["status"] == "received" and not data.get("hold") and time.monotonic() < deadline:
+                time.sleep(0.5)
+                data = read_controls(team)
+                item = proposal(data)
+    require(not data.get("hold"), "Dispatch held. Use resume for pause or restart for stop.")
+    item = proposal(data)
+    if item:
+        require(item["run"] == team.s["id"], "Steering request belongs to another run.")
+        require(item["status"] == "accepted", "Steering preview pending. Inspect /steering before resuming.")
+        raise Redirect
+
+
 def run_status(team):
     s = team.s
     if s.get("cleaned"):
         return "cleaned"
     if s.get("cleanup_started"):
         return "cleanup"
+    dispatch = dispatch_state(team, read_controls(team))
+    if dispatch:
+        return dispatch
     if s.get("candidate"):
         return "completed"
     if repair_state(s)[2]:
@@ -1802,13 +2071,22 @@ class Session:
             team = self.at(i)
             s = team.s
             prompt = s["request"].get("prompt") or (f"Issue #{s['issue']}" if s.get("issue") else "Lead discussion")
-            print(f"{i+1:>3}  {s['id']}  {run_status(team):11}  {display_text(prompt)}")
+            label = f"v{s['revision']} · " if s.get("revision") else ""
+            print(f"{i+1:>3}  {s['id']}  {run_status(team):11}  {label}{display_text(prompt)}")
             if s.get("candidate"):
                 for name, repo in team.sources.items():
                     print(f"     {display_text(repo.name)}  {revision(s['candidate'], name)}")
             print(f"     {display_text(s['branch'])}  ·  {display_text(team.root)}")
 
-    def follow_up(self, prompt, repairs):
+    def verify_sources(self):
+        parent = self.latest
+        for name, path in parent.paths(parent.tree).items():
+            parent.verify_tree(path, name, candidate=True)
+            require(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir") ==
+                    git(parent.sources[name], "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                    f"Source repository changed for {path}")
+
+    def follow_up(self, prompt, repairs, task_id=None):
         """Called with both the session and latest run locked."""
         parent = self.latest
         s = parent.s
@@ -1817,24 +2095,42 @@ class Session:
                 "Continue requires a completed, retained run. Resume any unfinished work first.")
         runtime, workspace = inside()
         check_runtime(runtime, s.get("auto", False))
-        # Reuse pinned commits, never today's source HEAD or an agent's working tree.
-        for name, path in parent.paths(parent.tree).items():
-            parent.verify_tree(path, name, candidate=True)
-            require(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir") ==
-                    git(parent.sources[name], "rev-parse", "--path-format=absolute", "--git-common-dir"),
-                    f"Source repository changed for {path}")
+        self.verify_sources()
         clean(parent.tree, s["candidate"])
-        rid = secrets.token_hex(4)
-        root = STATE / rid
         request = {"prompt": prompt.strip()}
         if "forge" in s["request"]:
             request["forge"] = s["request"]["forge"]
+        return self.register(request, s["candidate"], runtime, workspace,
+                             DEFAULT_REPAIRS if repairs is None else repairs, queue_task=task_id)
+
+    def revise(self, item, repairs):
+        s = self.latest.s
+        require(item["run"] == s["id"] and item["revision"] == s.get("revision", 0)
+                and item["base"] == s["base"] and not s.get("candidate"), "Stale steering request.")
+        runtime = self.latest.runtime
+        require(inside() == (runtime, s["workspace"]), "Resume in the original Herdr session.")
+        check_runtime(runtime, s.get("auto", False))
+        if not s.get("preparing"):
+            self.verify_sources()
+        require(repairs is None or repairs >= s["repairs"], "Cannot reduce the saved repair limit.")
+        request = dict(s["request"])
+        request["prompt"] = (request.get("prompt", "") + "\n\nOperator " + item["intent"] +
+                             " (takes precedence): " + item["text"]).strip()
+        return self.register(request, s["base"], runtime, s["workspace"], repairs or s["repairs"],
+                             steering_id=item["id"], revision=item["revision"]+1,
+                             queue_task=s.get("queue_task"), issue=s.get("issue"), security=item["security"])
+
+    def register(self, request, base, runtime, workspace, repairs, *, issue=None, **metadata):
+        s = self.latest.s
+        rid = secrets.token_hex(4)
+        root = STATE / rid
         config = {key: s[key] for key in ("repo", "repositories", "roles", "manual", "auto", "demo",
                                           "minutes", "parallel", "security") if key in s}
         state = dict(config, id=rid, session_id=self.id, parent_run=s["id"], request=request,
-                     issue=None, runtime=runtime, workspace=workspace, preparing=True, base=s["candidate"],
+                     issue=issue, runtime=runtime, workspace=workspace, preparing=True, base=base,
                      jobs={}, approved=[], branch="feat/herdr-" + rid,
-                     repairs=DEFAULT_REPAIRS if repairs is None else repairs)
+                     repairs=repairs)
+        state.update(metadata)
         previous = [j["reply"] for j in s["jobs"].values() if j["role"] == "lead" and "reply" in j]
         if previous:
             plan = previous[-1]
@@ -1844,7 +2140,8 @@ class Session:
         # Register before creating any Git objects. Interrupted setup resumes this same run.
         self.ids.append(rid)
         self.save()
-        return existing(rid)
+        self.latest = existing(rid)
+        return self.latest
 
 
 @contextlib.contextmanager
@@ -1867,7 +2164,8 @@ def rename_session(identifier, name):
         print(f"{session.id}  {session.name}")
 
 
-STATES = ("running", "preparing", "paused", "blocked", "exhausted", "completed", "cleanup", "cleaned", "unreadable")
+STATES = ("running", "preparing", "paused", "stopped", "steering", "blocked", "exhausted", "completed",
+          "cleanup", "cleaned", "unreadable")
 
 
 def session_rows(query="", state=None, here=False, include_cleaned=False, active=False):
@@ -1890,12 +2188,13 @@ def session_rows(query="", state=None, here=False, include_cleaned=False, active
             updated = max(team.state.stat().st_mtime, session.path.stat().st_mtime if session.path.exists() else 0)
             row = dict(id=session.id, name=session.name, project=str(team.repo), runs=len(session.ids),
                        latest=team.s["id"], repositories=len(team.sources), status=status_name,
+                       queued=len(pending(read_controls(team))),
                        updated=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(updated)))
         except (Stop, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
             if here or active:
                 continue
             row = dict(id=folder.name, name="Unreadable record", project="", runs=0, latest="",
-                       repositories=0, status="unreadable", updated="")
+                       repositories=0, status="unreadable", updated="", queued=0)
         if state and row["status"] != state:
             continue
         if not state and not include_cleaned and row["status"] == "cleaned":
@@ -1910,10 +2209,10 @@ def list_sessions(args):
     if args.json:
         print(json.dumps(rows, ensure_ascii=False))
         return
-    print("SESSION   STATUS       RUNS  REPOS  UPDATED (UTC)      NAME  /  PROJECT")
+    print("SESSION   STATUS       RUNS  REPOS  QUEUED  UPDATED (UTC)      NAME  /  PROJECT")
     for r in rows:
         date = r["updated"][:16].replace("T", " ")
-        print(f"{r['id']}  {r['status']:11}  {r['runs']:>4}  {r['repositories']:>5}  {date:16}   "
+        print(f"{r['id']}  {r['status']:11}  {r['runs']:>4}  {r['repositories']:>5}  {r['queued']:>6}  {date:16}   "
               f"{r['name']}  ·  {display_text(r['project'])}")
     if not rows:
         print("No matching sessions. Start one with herdteam run.")
@@ -1931,6 +2230,9 @@ def status(team):
         return
     print(f"{s['id']}  {s['repo']}  {s['branch']}\n{team.root}")
     print(f"Herdr runtime: {team.runtime.upper()} · {s['workspace']}")
+    data = read_controls(team)
+    print(f"Revision {s.get('revision', 0)} · {len(pending(data))} queued · "
+          f"{dispatch_state(team, data) or 'no dispatch hold'}")
     show_approvals(s)
     used, _, exhausted = repair_state(s)
     print(f"Repairs started: {used}/{s['repairs']}")
@@ -1975,6 +2277,8 @@ def watch(team):
             time.sleep(2)
             team = Team(team.root)
             screen.team = team
+            if dispatch_state(team, read_controls(team)) in {"paused", "stopped", "superseded"}:
+                break
     except KeyboardInterrupt:
         return
     finally:
@@ -2110,6 +2414,71 @@ def cleanup(team, dry_run=False):
     print(f"Kept {s['branch']} and {team.root}")
 
 
+def cleanup_run(rid, dry_run=False):
+    # Always target the exact run, including when the first run is historical.
+    with locked_session(rid) as locked, contextlib.ExitStack() as stack:
+        target = existing(rid)
+        if target.s.get("cleaned"):
+            print("Already cleaned.", target.root)
+            return
+        if rid not in {locked.id, locked.ids[-1]}:
+            stack.enter_context(supervisor_lock(target.root))
+        if rid == locked.ids[-1]:
+            current, data = stack.enter_context(controls(rid, rid))
+            require(dry_run or not (pending(data) or proposal(data)),
+                    "Finish or cancel pending tasks and resolve active steering before cleanup.")
+            current.latest = target
+        cleanup(target, dry_run=dry_run)
+
+
+def delete_session(sid, dry_run=False):
+    with locked_session(sid) as session, contextlib.ExitStack() as stack:
+        require(sid == session.id, "Use the session ID to delete its history.")
+        teams = [session.at(i) for i in range(len(session.ids))]
+        for team in teams[1:-1]:
+            stack.enter_context(supervisor_lock(team.root))
+        print("Move the following run records, drafts and reports to local trash. Keep all Git branches.")
+        for team in teams:
+            print(team.s["id"], run_status(team), display_text(team.s["branch"]), display_text(team.root))
+        if dry_run:
+            return
+        require(all(t.s.get("cleaned") and not t.s.get("cleanup_started") for t in teams),
+                "Clean every run first. Use /cleanup RUN_ID or herdteam cleanup RUN_ID.")
+        with controls(sid) as (_, data):
+            require(not (pending(data) or proposal(data)), "Resolve pending tasks and steering first.")
+        require(input(f"Type 'delete {sid}' to move this session to trash > ").strip() == "delete " + sid,
+                "Cancelled. No records moved.")
+        for team in teams:
+            require(existing(team.s["id"]).s == team.s and not cleanup_plan(team),
+                    "Run changed or still contains worktrees. Inspect before deletion.")
+        trash = STATE / "trash"
+        require(not trash.is_symlink(), "Unsafe trash path")
+        trash.mkdir(exist_ok=True, mode=0o700)
+        folder = trash / (sid + "-" + secrets.token_hex(4))
+        folder.mkdir(mode=0o700)
+        moved = []
+        try:
+            for team in reversed(teams):
+                team.root.rename(folder / team.root.name)
+                moved.append(team.root)
+        except (OSError, KeyboardInterrupt):
+            for root in reversed(moved):
+                (folder / root.name).rename(root)
+            raise
+        print("Session moved to", folder)
+
+
+def cleanup_prompt(session, arg):
+    args = arg.split()
+    dry = "--dry-run" in args
+    if dry:
+        args.remove("--dry-run")
+    require(len(args) <= 1, "Use /cleanup [RUN_ID] [--dry-run].")
+    rid = args[0] if args else session.ids[-1]
+    require(rid in session.ids, "Choose a run from this session's history.")
+    cleanup_run(rid, dry)
+
+
 def manage_installation(args):
     source = HERE
     marker = HERE / ".source"
@@ -2139,6 +2508,9 @@ def execute_run(team, ui, repairs=None):
         if not ui:
             show_approvals(team.s)
         team.execute(repairs=repairs)
+    except Redirect:
+        print("Applying approved steering in a fresh run. Earlier agent tabs may still be working.")
+        raise
     except RepairLimit:
         if team.ui:
             team.ui.snapshot()
@@ -2146,7 +2518,8 @@ def execute_run(team, ui, repairs=None):
     except (Exception, KeyboardInterrupt):
         if team.ui:
             team.ui.snapshot(paused=True)
-        print(f"Paused. Agents may still be running. Inspect their tabs, then use herdteam resume {team.s['id']}.",
+        action = "restart" if read_controls(team).get("hold") == "stop" else "resume"
+        print(f"Paused. Agents may still be running. Inspect their tabs, then use herdteam {action} {team.s['id']}.",
               file=sys.stderr)
         raise
     finally:
@@ -2154,25 +2527,60 @@ def execute_run(team, ui, repairs=None):
             team.ui.leave()
 
 
-def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None):
-    with locked_session(identifier) as session:
-        team = session.latest
-        require(identifier in {session.id, team.s["id"]}, "Historical run. Open the session to see its latest run.")
-        require(expected is None or expected == team.s["id"], "Session advanced. Check /history before retrying.")
-        require(not team.s.get("cleanup_started"), f"Cleanup was interrupted. Retry herdteam cleanup {team.s['id']}.")
-        if prompt is not None:
-            child = session.follow_up(prompt, repairs)
-            print(f"Session {session.id}  ·  run {len(session.ids)}  ·  {child.s['id']}", flush=True)
-            with supervisor_lock(child.root):
-                execute_run(child, ui)
-        elif team.s.get("cleaned"):
-            print("Cleaned. Retained branch", team.s["branch"], "and reports", team.root)
-        elif team.s.get("candidate"):
-            if ui:
-                team.ui = Dashboard(team)
-            status(team)
-        else:
-            execute_run(team, ui, repairs)
+def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None, restart=False, drain=False):
+    # Never skip a blocked task. Only a durable candidate unlocks the next one.
+    first = True
+    while True:
+        with locked_session(identifier) as locked, contextlib.ExitStack() as stack:
+            previous = locked.latest.s["id"]
+            with controls(identifier, expected or previous) as (session, data):
+                team = session.latest
+                s = team.s
+                require(not s.get("cleanup_started"), f"Cleanup was interrupted. Retry herdteam cleanup {s['id']}.")
+                if s.get("cleaned"):
+                    require(prompt is None and not drain, "Session has been cleaned.")
+                    print("Cleaned. Retained branch", s["branch"], "and reports", team.root)
+                    return
+                if restart and first:
+                    require(data.get("hold") == "stop", "Dispatch is not stopped. Use resume.")
+                if data.get("hold"):
+                    require(first and (restart or data["hold"] == "pause"),
+                            f"Dispatch held. Use herdteam restart {session.id} after stop, or resume after pause.")
+                    data.pop("hold")
+                    data.pop("held_run")
+                request = proposal(data)
+                waiting = pending(data)
+                if prompt is not None:
+                    require(not waiting, "Pending tasks exist. Use /next or /queue run.")
+                    team = session.follow_up(prompt, repairs)
+                elif request:
+                    require(request["status"] == "accepted", "Steering preview pending. Inspect /steering.")
+                    team = session.revise(request, repairs)
+                elif s.get("candidate"):
+                    if waiting:
+                        task = waiting[0]
+                        team = session.follow_up(task["prompt"], repairs, task["id"])
+                    elif first:
+                        if ui:
+                            team.ui = Dashboard(team)
+                        status(team)
+                        return
+                    else:
+                        return
+                elif drain:
+                    require(s.get("queue_task"), "Resume the unfinished run first.")
+                if team.s["id"] != previous:
+                    stack.enter_context(supervisor_lock(team.root))
+                    print(f"Session {session.id}  ·  run {len(session.ids)}  ·  {team.s['id']}", flush=True)
+            try:
+                execute_run(team, ui, repairs)
+                if not team.s.get("candidate"):
+                    return
+            except Redirect:
+                # Only a registered child can consume the approval.
+                pass
+            first, prompt, repairs, drain = False, None, None, False
+            identifier, expected = session.id, team.s["id"]
 
 
 def show_agents(team, key=""):
@@ -2228,14 +2636,34 @@ def inspect_run(team, command, arg, ui):
 
 
 READ_COMMANDS = "/status [--plain]   /agents [JOB]   /permissions   /repos"
-SESSION_HELP = (READ_COMMANDS + "\n/history   /watch   /rename NAME   /resume [REPAIR_TOTAL]   /continue TASK"
+CONTROL_HELP = ("/next TASK   /queue   /queue edit ID TASK   /queue move ID POSITION   /queue cancel ID"
+                "\n/steer CHANGE   /clarify DETAIL   /steering   /apply ID   /withdraw ID   /pause   /stop")
+SESSION_HELP = (READ_COMMANDS + "\n" + CONTROL_HELP +
+                "\n/history   /watch   /rename NAME   /resume [REPAIR_TOTAL]   /continue TASK   /restart   /queue run"
+                "\n/cleanup [RUN_ID] [--dry-run]   /delete [--dry-run]"
                 "\n/help   /back   /quit   ·   Type a follow-up request after verified completion.")
 
 
+def control_command(team, cmd, arg):
+    rid = team.s["id"]
+    if cmd == "/next":
+        queue_command(rid, "add", arg, expected=rid)
+    elif cmd == "/queue":
+        action, _, value = arg.partition(" ")
+        queue_command(rid, action or "list", value.strip(), expected=rid)
+    elif cmd in {"/apply", "/withdraw"}:
+        decide(rid, arg, cmd == "/apply")
+    elif cmd in {"/steer", "/clarify", "/steering", "/pause", "/stop"}:
+        steering(rid, cmd[1:], arg, expected=rid)
+    else:
+        return False
+    return True
+
+
 def inspect_waiting(team):
-    """Inspect a checkpoint without redirecting work or sharing an approval prompt."""
+    """Accept controls without sharing a provider approval prompt."""
     team.ui.leave()
-    print(READ_COMMANDS + "\nAgents can continue working. Press Enter to return to the dashboard.")
+    print(READ_COMMANDS + "\n" + CONTROL_HELP + "\nAgents can continue working. Press Enter to return.")
     # The operator can type a command directly or press Enter to see the choices.
     line = input().strip()
     while True:
@@ -2244,11 +2672,14 @@ def inspect_waiting(team):
             try:
                 if cmd == "/back":
                     return
-                if not inspect_run(existing(team.s["id"]), cmd, arg.strip(), True):
-                    print("Inspection only. " + READ_COMMANDS)
+                if control_command(team, cmd, arg.strip()):
+                    if cmd in {"/pause", "/stop", "/steer", "/clarify", "/apply"}:
+                        return
+                elif not inspect_run(existing(team.s["id"]), cmd, arg.strip(), True):
+                    print("Inspection only for run commands. Use /steer for corrections or /next for later.")
             except (Stop, OSError, ValueError, KeyError) as error:
                 print(display_text(error))
-        line = input("Inspect > ").strip()
+        line = input("Supervisor > ").strip()
         if not line:
             return
 
@@ -2276,7 +2707,20 @@ def session_console(identifier, ui):
                 return
             if inspect_run(team, cmd, arg, ui):
                 continue
-            if cmd == "/history":
+            if cmd == "/queue" and arg == "run":
+                resume_session(session.id, ui, expected=rid, drain=True)
+            elif control_command(team, cmd, arg):
+                continue
+            elif cmd == "/restart":
+                resume_session(session.id, ui, expected=rid, restart=True)
+            elif cmd == "/cleanup":
+                cleanup_prompt(session, arg)
+            elif cmd == "/delete":
+                require(arg in {"", "--dry-run"}, "Use /delete [--dry-run].")
+                delete_session(session.id, bool(arg))
+                if not arg:
+                    return
+            elif cmd == "/history":
                 session.history()
             elif cmd == "/rename":
                 rename_session(session.id, arg)
@@ -2291,6 +2735,7 @@ def session_console(identifier, ui):
                 else:
                     resume_session(session.id, ui, repair_limit(arg) if arg else None, expected=rid)
             elif cmd == "/continue" or not line.startswith("/"):
+                require(team.s.get("candidate"), "Use /steer to change active work or /next for a follow-up.")
                 resume_session(session.id, ui, prompt=arg if cmd == "/continue" else line, expected=rid)
             else:
                 if cmd != "/help":
@@ -2329,18 +2774,19 @@ def home():
         first = selected // page * page
         lines = [f"HerdTeam   /   Sessions ({len(rows)})   ·   {state or 'all'}   ·   "
                  f"{'here' if local else 'all projects'}   ·   {display_text(query)}",
-                 "", "   SESSION   STATUS       RUNS   REPOS   NAME / PROJECT"]
+                 "", "   SESSION   STATUS       RUNS   REPOS   QUEUED   NAME / PROJECT"]
         for pos, row in enumerate(rows[first:first+page], first):
             name = row["name"]
             project = Path(row["project"]).name
             if project and project != name:
                 name += " / " + display_text(project)
             lines.append(f"{'›' if selected == pos else ' '}  {row['id']}  {row['status']:11}  "
-                         f"{row['runs']:4}   {row['repositories']:5}   {name}")
+                         f"{row['runs']:4}   {row['repositories']:5}   {row['queued']:6}   {name}")
         if not rows:
             lines.append("No matches. Press N to start a run here.")
         lines += ["", "↑↓ Select   Enter Open   / Search   F Filter   L Here   N New",
-                  "R Resume   C Continue   H History   W Watch   A Rename   Q Quit"]
+                  "R Resume   C Continue   H History   W Watch   A Rename   Q Quit",
+                  "X Clean run   D Delete session   T Tasks"]
         try:
             sys.stdout.write("\033[?1049h\033[H\033[2J" +
                              "\n".join(cell(line, width - 1, pad=False) for line in lines))
@@ -2373,6 +2819,18 @@ def home():
                     session_console(sid, True)
                 elif key == "a":
                     rename_session(sid, input("Session name > "))
+                elif key == "x":
+                    current = Session(sid)
+                    current.history()
+                    choice = input(f"Run ID to clean [{current.ids[-1]}] > ").strip()
+                    cleanup_prompt(current, choice)
+                    input("Enter to return ")
+                elif key == "d":
+                    delete_session(sid)
+                    input("Enter to return ")
+                elif key == "t":
+                    queue_command(sid, "list")
+                    input("Enter to return ")
                 elif key == "h":
                     Session(sid).history()
                     input("Enter to return ")
@@ -2463,6 +2921,25 @@ def main(argv=None):
     remove = cmds.add_parser("cleanup", help="Remove clean worktrees, keeping the branch and run records")
     remove.add_argument("id")
     remove.add_argument("--dry-run", action="store_true", help="Inspect worktrees without removing them")
+    delete = cmds.add_parser("delete", help="Move a cleaned session and all run records to local trash")
+    delete.add_argument("id")
+    delete.add_argument("--dry-run", action="store_true")
+    queue = cmds.add_parser("queue", help="Manage pending tasks or run them in order")
+    queue.add_argument("id")
+    queue.add_argument("action", choices=("list", "add", "edit", "move", "cancel", "run"),
+                       nargs="?", default="list")
+    queue.add_argument("values", nargs="*", help="TASK, TASK_ID, TASK_ID TASK or TASK_ID POSITION")
+    queue.add_argument("--plain", action="store_true")
+    for name, help_text in (("steer", "Propose a scope change"), ("clarify", "Clarify the current request"),
+                            ("steering", "Inspect steering decisions"), ("apply", "Accept a previewed proposal"),
+                            ("withdraw", "Withdraw a proposal"), ("pause", "Pause at a safe boundary"),
+                            ("stop", "Hold dispatch until restart"), ("restart", "Explicitly resume stopped work")):
+        control = cmds.add_parser(name, help=help_text)
+        control.add_argument("id")
+        if name in {"steer", "clarify", "apply", "withdraw"}:
+            control.add_argument("value")
+        if name == "restart":
+            control.add_argument("--plain", action="store_true")
     args = cli.parse_args(argv)
     if args.cmd in {"upgrade", "uninstall"}:
         manage_installation(args)
@@ -2488,18 +2965,23 @@ def main(argv=None):
         return
     session = Session(args.id)
     team = session.latest if args.id == session.id else existing(args.id)
-    if args.cmd == "open":
+    if args.cmd == "queue":
+        if args.action == "run":
+            require(not args.values, "Use queue SESSION_ID run.")
+            resume_session(args.id, ui, expected=session.ids[-1], drain=True)
+        else:
+            queue_command(args.id, args.action, " ".join(args.values), expected=session.ids[-1])
+    elif args.cmd == "restart":
+        resume_session(args.id, ui, expected=session.ids[-1], restart=True)
+    elif args.cmd in {"steer", "clarify", "steering", "pause", "stop", "apply", "withdraw"}:
+        require(args.id in {session.id, session.ids[-1]}, "Choose the current run.")
+        control_command(session.latest, "/" + args.cmd, getattr(args, "value", ""))
+    elif args.cmd == "delete":
+        delete_session(args.id, args.dry_run)
+    elif args.cmd == "open":
         session_console(session.id, ui)
     elif args.cmd == "cleanup":
-        # Cleanup is always run-specific. Never redirect a destructive command to a child.
-        with locked_session(args.id) as locked, contextlib.ExitStack() as stack:
-            target = existing(args.id)
-            if target.s.get("cleaned"):
-                print("Already cleaned.", target.root)
-                return
-            if args.id not in {locked.id, locked.ids[-1]}:
-                stack.enter_context(supervisor_lock(target.root))
-            cleanup(target, dry_run=args.dry_run)
+        cleanup_run(args.id, args.dry_run)
     elif args.cmd == "status":
         if args.run:
             require(args.run in session.ids, "Run does not belong to this session.")
