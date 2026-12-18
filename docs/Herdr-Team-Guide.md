@@ -663,6 +663,37 @@ When you use `--approve`, the supervisor leaves the live display to show the pla
 
 The dashboard uses the Python standard library. Set `NO_COLOR=1` for a monochrome layout. Redirection, CI and terminals with `TERM=dumb` default to the original log format. Use `--plain` with `run`, `demo` or `resume` to keep the full event log and JSON plan visible in any terminal.
 
+### Guide a repair
+
+Use `/help repair` in the session or run the equivalent commands from a terminal. These controls apply to the current run. A new request starts with its own settings.
+
+| Session command | Terminal example | Effect |
+| --- | --- | --- |
+| `/repairs` | `herdteam repairs a1b2c3d4` | Show failed rounds, group counts, typical stage times and saved guidance. |
+| `/findings` | `herdteam findings a1b2c3d4` | List open groups with priority, ID and related rounds. |
+| `/findings ID` | `herdteam findings a1b2c3d4 ID` | Read every linked note and the decision history. Use `--all` for earlier entries. |
+| `/guide TEXT` | `herdteam guide a1b2c3d4 "Cover all reported boundary cases together"` | Append a direction for the next repair lead. |
+| `/repairs fixed` | `herdteam repairs a1b2c3d4 fixed` | Keep the configured writer models. Use `auto` to restore escalation. |
+| `/triage ID defer REASON` | `herdteam triage a1b2c3d4 ID defer "Track naming in issue 42"` | Defer an eligible finding on the paused candidate. |
+
+**Preserving work.** A new repair starts from the current integrated commits. Guidance and model settings are saved when the supervisor starts that round. Later instructions go to the following repair. Guidance cannot change the scope or remove original checks. Use `/steer` or `/clarify` for a change that needs a new plan and verification. Older checkpoints need no conversion. Existing assignments and reports are reused. The next new repair picks up the new behavior.
+
+**Verification.** The lead identifies targeted regression checks separately from the complete checks. Focused QA and independent review run together on the diff from the previous candidate, including affected callers and contracts. Their jobs have names such as `r2-f-qa` and `r2-f-review`. A defect here can skip the expensive full checks on a failing candidate. When the focused checks clear, full QA runs on the integrated candidate. All required reviewers and any required security review then check the full changes from the original baseline. Only this full verification can authorize a draft. A successful repair can take longer because it includes both stages.
+
+**Progress and timing.** The register reconstructs findings from saved reports. Overlapping lines in the same file suggest a relationship. Inspect the individual notes before treating them as one defect. A full check can resolve a previously reported issue. A focused check alone cannot clear unrelated issues. Use `/findings --all` to see resolved, recurring, accepted and deferred entries. Both `/findings --json` and `/repairs --json` include the register, timing and recorded decisions.
+
+Before the next repair the estimate uses the median elapsed time through full review for up to three recent repairs. During work it uses the last five samples per stage and elapsed time. Parallel jobs count once. Older runs use mailbox timestamps when available. Estimates can include waits and exclude stages with no timing history. The estimate covers one round through review. Further repairs and delivery time are unknown.
+
+**Repeated failures.** After two failed rounds, automatic escalation can use a stronger writer model already selected on the same team and provider, subject to quota. Sol can move to Astra and Hydrogen to Neon. Explicit model overrides and CLI defaults stay in place. The preset and provider permissions stay unchanged. The supervisor pauses if the same location recurs three times, three comparable rounds show no reduction in groups, four rounds fail, or only optional findings remain. Inspect `/findings`, add guidance if useful and use `/resume` to acknowledge the pause. An exhausted budget still needs a higher total for additional repairs.
+
+**Operator decisions.** P0 is critical, P1 is high priority, P2 is required and P3 is optional polish. Only groups entirely rated P3 by regular reviewers qualify. QA failures, security findings, unrated notes and higher priorities remain blocking. With the supervisor idle, inspect `/findings ID` and use one of the following commands with an explicit reason.
+
+- `/triage ID accept REASON` accepts the finding as it stands.
+- `/triage ID defer REASON` records a follow-up decision. It does not create an issue or queue a task.
+- `/triage ID reopen REASON` restores the requirement before resuming.
+
+Use `/resume` to reevaluate. Decisions apply only to the exact report group, candidate and verification stage. A focused decision cannot clear a full review. The original reports stay intact. The audit history and reasons appear in the local draft, so keep reasons suitable for that audience.
+
 ### Extend a repair limit
 
 Round `r0` is the initial work. Repairs start at `r1`. New runs and demos allow three repairs by default. A plain resume keeps the saved limit, including on older runs. To raise the total after the first repair failed, run the following in the original desktop space or TUI workspace.

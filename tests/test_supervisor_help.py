@@ -41,14 +41,14 @@ class SupervisorHelpTests(WorkflowFixture):
         self.assertLess(len(initial.splitlines()), 10)
         index = self.render()
         self.assertEqual(re.findall(r"^ +/help (\w+)", index, re.M),
-                         ["inspect", "run", "queue", "steer", "capacity", "session", "cleanup"])
+                         ["inspect", "run", "queue", "repair", "steer", "capacity", "session", "cleanup"])
         self.assertNotIn("/queue edit", index)
         self.assertEqual(self.team.state.read_bytes(), before)
         self.assertFalse(self.agents.calls)
 
     def test_command_reference_and_search(self):
         full = self.render("all", 110)
-        self.assertEqual(len([line for line in full.splitlines() if line.strip().startswith("/")]), 36)
+        self.assertEqual(len([line for line in full.splitlines() if line.strip().startswith("/")]), 40)
         for _, commands in ht.HELP_TOPICS.values():
             for syntax, description, detail in commands:
                 self.assertIn(syntax, full)

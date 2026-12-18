@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 import fcntl
 from functools import cache
 import json
+import hashlib
+import statistics
 import os
 from pathlib import Path
 import re
@@ -534,6 +536,8 @@ def validate_plan(p, repositories=None):
     require(nonempty(p.get("goal")) and nonempty(p.get("contract")), "Missing goal or interface contract")
     require(strings(p.get("acceptance")) and strings(p.get("checks")), "Missing acceptance criteria or checks")
     require(nonempty(p.get("baseline")) and isinstance(p.get("security"), bool), "Missing baseline or security decision")
+    if "repair_checks" in p:
+        require(strings(p["repair_checks"]), "Invalid targeted repair checks")
     seen = set()
     for wave in waves:
         owned = {}
@@ -700,7 +704,10 @@ inspect the new candidate via git diff base_sha candidate_sha from the supplied 
 Use context.failure.groups to plan one coherent fix per root cause. A group can contain
 distinct issues at the same location. Address every note, including security findings.
 For recurring findings, inspect the previous fixes and explain in contract why the new
-approach will work. Require a focused regression check for each failure.
+approach will work. Require a focused regression check for each failure. For a repair provide
+repair_checks as a separate nonempty list of targeted checks for the changed paths and related
+defects. Keep the complete verification list in checks. Apply context.repair_guidance within
+the existing scope only. Do not weaken requirements or omit verification.
 Translate the objective into the minimum useful set of assignments.
 An OK plan requires at least one nonempty wave of concrete writer assignments. Checkouts
 start from committed HEAD. The supervisor cannot import, stage or commit edits from the
@@ -766,6 +773,8 @@ def guidance(role, draft_kind="pull request", workspace=False):
     return ("No repository edits. Keep reviews defensive. Focus on correctness, prevention and remediation. "
             "Omit unnecessary exploit details. Use FAIL with findings as a list of strings (path, line, consequence "
             "and correction) for actionable defects and BLOCKED for unverifiable claims. "
+            "Start each finding with P0 (critical), P1 (high), P2 (required) or P3 (optional polish only). "
+            "Never classify security, correctness or missing required coverage as P3. "
             "OK means a passing review with an empty findings array.")
 
 
@@ -817,6 +826,284 @@ def repair_feedback(failed, history, repositories=()):
     if "qa" in failed:
         feedback["qa"] = failed["qa"]
     return feedback
+
+
+
+def verification_reports(s, gate):
+    """Read only durable, validated handoffs, including those from pre-register runs."""
+    return {role: job["reply"] for role in ("qa", *REVIEW_ROLES)
+            if (job := s["jobs"].get(f"{gate}-{role}")) and "reply" in job}
+
+
+def finding_severity(note):
+    match = re.match(r"^\s*\[?(p[0-3]|critical|high|medium|low(?=\]|:|\s*[-–—]))\]?(?=[\s:–—-])", note, re.I)
+    if not match:
+        # Older reports sometimes put the priority after one or more locations.
+        match = re.search(r"\((critical|high|medium)(?=[,)])", note, re.I)
+    if not match:
+        return "unrated"
+    label = match[1].lower()
+    return {"critical": "P0", "high": "P1", "medium": "P2", "low": "P3"}.get(label, label.upper())
+
+
+def gate_findings(s, gate, reports):
+    failures = {role: reports[role] for role in ("qa", *REVIEW_ROLES)
+                if role in reports and reports[role]["status"] == "FAIL"}
+    if not failures:
+        return []
+    groups = repair_feedback(failures, [], s.get("repositories") or ())["groups"]
+    decisions = {event["id"]: event for event in s.get("triage", [])}
+    for group in groups:
+        roles = sorted({role for names in group["notes"].values() for role in names})
+        levels = [finding_severity(note) for note in group["notes"]]
+        severity = min(levels, key=("P0", "P1", "P2", "unrated", "P3").index)
+        eligible = severity == "P3" and not group["qa"] and "security" not in roles
+        # A decision is valid for exactly this evidence, gate, run and candidate.
+        identity = [s["id"], gate, {role: reports[role]["sha"] for role in roles}, group["notes"]]
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:12]
+        event = decisions.get(digest) if eligible else None
+        disposition = event["action"] if event and event["action"] != "reopen" else "open"
+        group.update(id=digest, gate=gate, severity=severity, eligible=eligible, roles=roles,
+                     duplicates=sum(map(len, group["notes"].values())) - 1, disposition=disposition)
+    return groups
+
+
+def unresolved(s, gate, reports):
+    """Keep original reports intact. Filter only explicitly triaged low-priority notes."""
+    groups = gate_findings(s, gate, reports)
+    open_notes = {text for group in groups if group["disposition"] == "open" for text in group["notes"]}
+    failed = {}
+    for role, report in reports.items():
+        if report["status"] == "FAIL":
+            if role == "qa":
+                failed[role] = report
+            else:
+                notes = [n for n in report["findings"] if n.strip() in open_notes]
+                if notes:
+                    failed[role] = dict(report, findings=notes)
+    return failed
+
+
+def finding_register(s):
+    """Project the append-only job history and decisions, without rewriting legacy runs."""
+    entries = []
+    for number in range(repair_state(s)[0] + 1):
+        for gate in (f"r{number}-f", f"r{number}"):
+            reports = verification_reports(s, gate)
+            if not reports:
+                continue
+            groups = gate_findings(s, gate, reports)
+            prior = list(entries)
+            for group in groups:
+                matches = [old for old in prior if same_finding(group, old)]
+                group["round"] = number
+                group["previous_rounds"] = sorted({old["round"] for old in matches if old["round"] < number})
+                group["state"] = {"accept": "accepted", "defer": "deferred"}.get(group["disposition"], "open")
+                for old in matches:
+                    if old["state"] == "open":
+                        old["state"] = "recurring"
+            # A focused check or a QA failure says nothing about unrelated prior defects.
+            if gate == f"r{number}" and gate_complete(s, gate):
+                for old in prior:
+                    if old["state"] == "open" and all(role in reports for role in old["roles"]):
+                        old["state"] = "resolved"
+            entries.extend(groups)
+    return entries
+
+
+def convergence(history):
+    recent = history[-3:]
+    if len(recent) < 3:
+        return ""
+    if any(all(any(same_finding(group, old) for old in prior) for prior in recent[:-1])
+           for group in recent[-1]):
+        return "Same location in three consecutive rounds"
+    counts = [len(groups) for groups in recent]
+    if len({any(g["qa"] for g in row) for row in recent}) == 1 and counts[0] <= counts[1] <= counts[2]:
+        return "No reduction in finding groups for three rounds"
+    if len(history) >= 4:
+        return "Four or more failed rounds without delivery"
+    return ""
+
+
+def round_history(s, entries):
+    history = []
+    for n in range(repair_state(s)[0] + 1):
+        gate = current_gate(s, n)
+        groups = [g for g in entries if g["gate"] == gate and g["disposition"] == "open"]
+        if groups:
+            history.append(groups)
+    return history
+
+
+def repair_timing(team):
+    """Elapsed wall time includes operator waits. Parallel work counts only once."""
+    s = team.s
+    rounds = {}
+    for key, job in s["jobs"].items():
+        match = re.match(r"r(\d+)-", key)
+        if not match:
+            continue
+        stage = ("focus" if key.startswith(match[0] + "f-") else
+                 "build" if job["role"] in WRITERS else "review" if job["role"] in REVIEW_ROLES else job["role"])
+        times = []
+        for field, path in (("started_at", "brief"), ("finished_at", "result")):
+            stamp = job.get(field)
+            if not stamp and job.get(path):
+                try:
+                    file = Path(job[path])
+                    if file.is_relative_to(team.root / "mail") and not file.is_symlink():
+                        stamp = file.stat().st_mtime
+                except OSError:
+                    pass
+            times.append(stamp)
+        if times[0]:
+            rounds.setdefault(int(match[1]), {}).setdefault(stage, []).append(
+                (times[0], times[1] if "reply" in job else None))
+    samples, durations, complete = {}, [], []
+    required = {"lead", "build", "qa", "review"}
+    for number, stages in sorted(rounds.items()):
+        minutes = {}
+        for stage, pairs in stages.items():
+            if all(end and end >= start for start, end in pairs):
+                elapsed = max(end for _, end in pairs) - min(start for start, _ in pairs)
+                minutes[stage] = round(elapsed / 60, 1)
+                if number:
+                    samples.setdefault(stage, []).append(elapsed / 60)
+        if number and required <= minutes.keys() and stages.keys() == minutes.keys() and gate_complete(s, f"r{number}"):
+            starts = [start for start, _ in stages["lead"]]
+            ends = [end for _, end in stages["review"]]
+            if max(ends) > min(starts):
+                complete.append((max(ends) - min(starts)) / 60)
+        durations.append(dict(round=number, minutes=minutes))
+    typical_round = round(statistics.median(complete[-3:]), 1) if complete else None
+    typical = {stage: round(statistics.median(values[-5:]), 1) for stage, values in samples.items()}
+    remaining = None
+    extra_focus = False
+    used, current, _ = repair_state(s)
+    if not s.get("candidate") and "release" not in s["jobs"] and required <= typical.keys():
+        stages = rounds.get(used, {})
+        upcoming = (bool(current_failures(s, used, current)) and all("reply" in j for j in current)
+                    and gate_complete(s, current_gate(s, used)))
+        order = ["lead", "build", "focus", "qa", "review"]
+        index = 0 if upcoming else max((order.index(k) for k in stages if k in order), default=0)
+        remaining = typical_round if upcoming and typical_round else sum(typical.get(k, 0) for k in order[index:])
+        if not upcoming and order[index] in stages:
+            elapsed = (time.time() - min(t[0] for t in stages[order[index]])) / 60
+            remaining -= min(max(0, elapsed), typical.get(order[index], 0))
+        remaining = max(1, round(remaining))
+        extra_focus = "focus" not in typical and (upcoming or index <= 2)
+    return dict(rounds=durations, median_minutes=typical, remaining_minutes=remaining,
+                extra_focus=extra_focus,
+                typical_round_minutes=typical_round, samples=min(3, len(complete)))
+
+
+def repair_summary(team, data):
+    s = team.s
+    entries = finding_register(s)
+    history = round_history(s, entries)
+    settings = data.get("repair_settings", {}).get(s["id"], {})
+    number, jobs, _ = repair_state(s)
+    warning = convergence(history) if not s.get("candidate") and current_failures(s, number, jobs) else ""
+    return dict(run=s["id"], round=number, limit=s["repairs"], timing=repair_timing(team),
+                warning=warning,
+                counts=[len(groups) for groups in history], escalation=settings.get("escalation", True),
+                guidance=settings.get("guidance", []), decisions=s.get("triage", []), findings=entries)
+
+
+def timing_label(timing):
+    minutes = timing["remaining_minutes"]
+    if minutes is None:
+        return ""
+    extra = " + focused checks" if timing["extra_focus"] else ""
+    return f"Est. through review ~{minutes} min{extra} · one round"
+
+
+def repair_command(team, command, arg):
+    s = team.s
+    rid = s["id"]
+    if command == "guide" or (command == "repairs" and arg in ("auto", "fixed")):
+        with controls(rid, rid) as (session, data):
+            current = session.latest.s
+            require(not current.get("candidate") and not current.get("cleanup_started") and not current.get("cleaned"),
+                    "Choose an unfinished run.")
+            require(not proposal(data), "Resolve pending steering first.")
+            settings = data.setdefault("repair_settings", {}).setdefault(rid, {})
+            n = max(repair_state(current)[0], *(int(k[1:]) for k in current.get("repair_cycles", {})), 0) + 1
+            if command == "guide":
+                text = instruction(arg)
+                settings.setdefault("guidance", []).append(dict(round=n, text=text, at=int(time.time())))
+            else:
+                settings["escalation"] = arg == "auto"
+        print(f"Saved for repair {n}. Current work and verification requirements are unchanged.")
+        return
+    if command == "triage":
+        token, _, rest = arg.partition(" ")
+        action, _, reason = rest.strip().partition(" ")
+        require(action in ("accept", "defer", "reopen") and nonempty(reason) and len(reason) <= 500
+                and reason.isprintable(), "Use /triage ID accept|defer|reopen REASON (up to 500 characters).")
+        with locked_session(rid) as session, controls(rid, rid) as (_, data):
+            latest = session.latest
+            state = latest.s
+            n, jobs, _ = repair_state(state)
+            require(not state.get("candidate") and not state.get("cleanup_started") and not state.get("cleaned")
+                    and not proposal(data) and jobs and all("reply" in job for job in jobs)
+                    and not state.get("waiting") and f"r{n+1}" not in state.get("repair_cycles", {})
+                    and "release" not in state["jobs"], "Triage requires a paused, unfinished verification.")
+            gate = current_gate(state, n)
+            reports = verification_reports(state, gate)
+            require("qa" in reports and gate_complete(state, gate), "Wait for verification to finish first.")
+            group = next((g for g in gate_findings(state, gate, reports) if g["id"] == token), None)
+            require(group and group["eligible"], "Choose a current P3 review finding. QA and security cannot be waived.")
+            require((action == "reopen") == (group["disposition"] != "open"), "Reopen a decision before changing it.")
+            sha = reports[group["roles"][0]]["sha"]
+            clean(latest.tree, sha)
+            state.setdefault("triage", []).append(dict(id=token, action=action, reason=reason.strip(), gate=gate,
+                                                       sha=sha, actor="operator", at=int(time.time()),
+                                                       location=group["key"], findings=list(group["notes"])))
+            latest.checkpoint()
+        print(f"Recorded {action} for {token}. Use /resume to recheck the gate.")
+        return
+    report = repair_summary(team, read_controls(team))
+    if arg == "--json":
+        print(json.dumps(report, ensure_ascii=False))
+        return
+    if command == "repairs":
+        require(not arg, "Use /repairs [auto|fixed|--json].")
+        print(f"Repair {report['round']}/{report['limit']} · model escalation " + ("auto" if report["escalation"] else "fixed"))
+        print("Failed rounds · finding groups", " → ".join(map(str, report["counts"])) or "none")
+        print("Recent medians (min) ·", " · ".join(f"{k} {v:g}" for k, v in report["timing"]["median_minutes"].items()) or "pending")
+        timing = report["timing"]
+        if timing["samples"]:
+            print(f"Median through full review · {timing['typical_round_minutes']:g} min · {timing['samples']} recent repairs")
+        print(timing_label(timing) or "No estimate available.")
+        if report["warning"]:
+            print(report["warning"], "· /findings to inspect · /guide TEXT for the next repair")
+        for note in report["guidance"]:
+            print(f"r{note['round']} guidance · {display_text(note['text'])}")
+        return
+    found = False
+    for item in report["findings"]:
+        if arg not in ("--all", item["id"]) and (arg or item["state"] != "open"):
+            continue
+        found = True
+        location = item["key"] + (f":{item['start']}" if item["start"] else "")
+        flag = "required"
+        if item["eligible"]:
+            flag = ("triage eligible" if item["gate"] == current_gate(s, report["round"])
+                    and not s.get("candidate") else "historical")
+        print(display_text(f"{item['id']}  {item['gate']}  {item['severity']}  {item['state']}  {flag}  {location}"))
+        if item["previous_rounds"] or item["duplicates"]:
+            print(f"  Related rounds {item['previous_rounds']} · overlapping notes {item['duplicates']}")
+        for note, roles in item["notes"].items():
+            print(display_text(f"  {', '.join(roles)} · {note}" if arg == item["id"] else
+                               cell(f"  {', '.join(roles)} · {note}", max(32, shutil.get_terminal_size().columns - 1), pad=False)))
+        for event in report["decisions"]:
+            if event["id"] == item["id"]:
+                print(display_text(f"  {event['action']} · {when(event['at'])} · {event['reason']}"))
+    if not found:
+        require(arg in ("", "--all"), "Unknown finding ID. Use /findings --all.")
+        print("No open findings.")
 
 
 USAGE_TIMEOUT = 8
@@ -1366,13 +1653,35 @@ def missing_review(key, job, state):
             f"Only after resolving the cause and closing the tab, use /retry {key}.")
 
 
+def current_gate(state, number):
+    return f"r{number}" if f"r{number}-qa" in state["jobs"] else f"r{number}-f"
+
+
+def gate_complete(state, gate):
+    # A wave can be interrupted before every assigned job has a mailbox.
+    qa = state["jobs"].get(gate + "-qa", {})
+    if not gate.endswith("-f") and qa.get("reply", {}).get("status") == "FAIL":
+        return True
+    expected = qa.get("verification_roles", ["qa"])
+    return all("reply" in state["jobs"].get(f"{gate}-{role}", {}) for role in expected)
+
+
+def current_failures(state, number, jobs):
+    failed = {j["role"]: j["reply"] for j in jobs if j.get("reply", {}).get("status") == "FAIL"}
+    if failed and state.get("triage"):
+        return unresolved(state, current_gate(state, number), failed)
+    return failed
+
+
 def repair_state(state):
     jobs = state["jobs"]
     used = max((int(m[1]) for k in jobs if (m := re.fullmatch(r"r(\d+)-lead", k))), default=0)
-    current = [job for key, job in jobs.items() if key.startswith(f"r{used}-") or key == "release"]
+    full = f"r{used}-qa" in jobs
+    current = [job for key, job in jobs.items() if (key.startswith(f"r{used}-") or key == "release")
+               and not (full and job.get("focused"))]
     exhausted = (not state.get("candidate") and used == state["repairs"]
-                 and any(j.get("reply", {}).get("status") == "FAIL" for j in current)
-                 and all("reply" in j for j in current))
+                 and all("reply" in j for j in current) and bool(current_failures(state, used, current))
+                 and gate_complete(state, current_gate(state, used)))
     return used, current, exhausted
 
 
@@ -1521,7 +1830,7 @@ class Dashboard:
             return f"{number} {noun}" + ("" if number == 1 else "s")
 
         commits = sum(1 for j in s["jobs"].values() for item in j.get("increments", []) if item.get("integrated"))
-        failures = {j["role"]: j["reply"] for j in current if j.get("reply", {}).get("status") == "FAIL"}
+        failures = current_failures(s, used, current)
         findings = sum(len(r["findings"]) for role, r in failures.items() if role != "qa")
         stats = [f"Repairs {used}/{s['repairs']}", count(len(team.sources), "repo"), count(commits, "commit")]
         if s.get("revision"):
@@ -1539,10 +1848,19 @@ class Dashboard:
         elif len("   ·   ".join(stats)) > width:
             stats = [stats[0], *stats[3:]]
         add("   ·   ".join(stats))
+        if not compact and used and (not live or height >= 21):
+            estimate = timing_label(repair_timing(team))
+            if estimate:
+                add(estimate + " · /repairs", "2")
+            if not done and s.get("repair_pause") and failures:
+                add(s["repair_pause"] + " · /findings · /guide TEXT", "1;33")
 
-        stages = ("Plan", "Build", "QA", "Review", "Draft")
+        focused = any(job.get("focused") for job in current)
+        stages = ("Plan", "Build", "QA + review", "Full", "Draft") if focused else ("Plan", "Build", "QA", "Review", "Draft")
         def stage(job):
             role = job["role"]
+            if job.get("focused"):
+                return 2
             return 1 if role in WRITERS else {"lead": 0, "qa": 2, "release": 4}.get(role, 3)
 
         index = max(map(stage, current), default=0)
@@ -1590,7 +1908,12 @@ class Dashboard:
 
         if not compact and lines[-1] and (not live or height >= 21):
             add()
-        rule(f"AGENTS  /  REPAIR {used}" if used else "AGENTS  /  INITIAL ROUND")
+        heading = f"AGENTS  /  REPAIR {used}" if used else "AGENTS  /  INITIAL ROUND"
+        if focused:
+            heading += "  /  FOCUSED QA + REVIEW"
+        elif f"r{used}" in s.get("repair_cycles", {}) and f"r{used}-qa" in s["jobs"]:
+            heading += "  /  FULL VERIFICATION"
+        rule(heading)
         fields = [("Agent", 15), ("Provider", 12), ("Pane", 8), ("Status", 14)]
         if width >= 94:
             fields.insert(2, ("Model", 23))
@@ -1604,6 +1927,8 @@ class Dashboard:
         for job in current:
             spec = job_spec(team, job)
             label, color = self.verdict(job)
+            if job.get("reply", {}).get("status") == "FAIL" and job["role"] not in failures:
+                label, color = "✓ Triaged", "33"
             data = {"Agent": job["role"], "Provider": "Codex" if spec["kind"] == "codex" else "Antigravity",
                     "Model": spec.get("selected") or "default", "Pane": job.get("pane", "—"), "Status": label}
             row = "".join(fmt(cell(data[key], n), color if key == "Status" else "1" if key == "Agent" else "0")
@@ -1809,7 +2134,8 @@ class Team:
         attempt = len(past) + 1
         # Completed rounds need no live tabs. Give a resumed repair its own candidate
         # checkout and lead, even if the original terminal has closed or been reused.
-        reuse_lead = (role == "lead" and not past and not (self.resuming and context.get("failure"))
+        reuse_lead = (role == "lead" and not past and not context.get("repair_guidance")
+                      and not (self.resuming and context.get("failure"))
                       and not self.s.get("retired")
                       and self.s.get("lead_provider", spec["kind"]) == spec["kind"])
         stem = "lead" if reuse_lead else key
@@ -1844,6 +2170,15 @@ class Team:
                      request=self.s["request"], skills=role_skills(spec, box / key), context=context,
                      result_path=str(result), expected_shape={"sha": sha, "status": "OK",
                                                                "summary": "factual summary", **schema})
+        if role == "lead" and context.get("failure"):
+            brief["expected_shape"]["repair_checks"] = ["targeted regression check"]
+        if context.get("focus"):
+            brief["base_sha"] = context["focus"]["previous_sha"]
+            brief["mission"] = ("Verify this repair independently. Inspect the incremental diff, affected callers, "
+                                "sibling contracts and regression coverage. Full verification follows separately.")
+            brief["instructions"] += (" This is an early focused check. Compare base_sha to candidate_sha. "
+                                      "Check the listed prior defects and regressions in the affected code only. "
+                                      "QA and review run independently in parallel. No full QA report is expected here.")
         if previous.get("increments"):
             brief["completed"] = [dict(sha=i["sha"], subject=i["subject"]) for i in previous["increments"]]
             brief["expected_shape"]["sha"] = start
@@ -1865,7 +2200,12 @@ class Team:
         save(brief_path, brief)
         name = f"ht-{self.s['id']}-{stem}"
         job = dict(role=role, name=name, tree=str(tree), sha=sha, start=start, result=str(result),
-                   phase="prepared", brief=str(brief_path))
+                   phase="prepared", brief=str(brief_path), started_at=time.time())
+        if context.get("focus"):
+            job["focused"] = True
+        if role == "qa":
+            job["required_checks"] = context["plan"]["checks"]
+            job["verification_roles"] = context.get("verification_roles", ["qa"])
         job.update(attempt=attempt, route={k: spec[k] for k in ("kind", "model", "selected", "effort") if k in spec})
         if previous.get("increments"):
             job.update(commit=start, increments=[dict(i) for i in previous["increments"]])
@@ -2190,6 +2530,11 @@ class Team:
             if policy in ("pause", "ask") or not limit["next_check"]:
                 detail += " · needs operator"
             return None, detail
+        if (not job and not reason and role in WRITERS and
+                s.get("repair_cycles", {}).get(key.split("-")[0], {}).get("escalation")):
+            stronger = self.escalated_writer(role, spec)
+            if stronger:
+                spec, reason = stronger, "repair escalation"
         if job and job.get("cooldown") and not reason:
             if job["phase"] == "starting":
                 job.pop("cooldown")
@@ -2464,7 +2809,7 @@ class Team:
         elif role == "qa":
             if status == "OK":
                 evidence = data.get("results")
-                required = self.s["required"]
+                required = job.get("required_checks", self.s["required"])
                 require(nonempty(data.get("coverage")) and isinstance(evidence, list)
                         and len(evidence) == len(required)
                         and all(isinstance(r, dict) and nonempty(r.get("command")) and nonempty(r.get("evidence"))
@@ -2475,7 +2820,7 @@ class Team:
                     f"Review status and findings disagree at {path}")
         job.pop("check_pool", None)
         job.pop("policy_blocked", None)
-        job.update(phase="returned", reply=data)
+        job.update(phase="returned", reply=data, finished_at=time.time())
         self.checkpoint()
         return data
 
@@ -2560,7 +2905,75 @@ class Team:
     def needs_approval(self, label):
         return self.s["manual"] or (self.s.get("steering_id") and label == "r0 plan")
 
-    def partial_report(self, attempt, head, feedback, qa, reviews):
+    def start_repair(self, prefix, number, head, history):
+        """Freeze the next lead's guidance before dispatch, under the operator command lock."""
+        with controls(self.s["id"], self.s["id"]) as (_, data):
+            check_controls(self, data)
+            settings = data.get("repair_settings", {}).get(self.s["id"], {})
+            cycle = dict(previous_sha=head, escalation=len(history) >= 2 and settings.get("escalation", True),
+                         guidance=[note["text"] for note in settings.get("guidance", []) if note["round"] == number])
+            self.s.setdefault("repair_cycles", {})[prefix] = cycle
+            self.s.pop("repair_pause", None)
+            self.checkpoint()
+        return cycle
+
+    def escalated_writer(self, role, spec):
+        # Use a stronger model already selected on this team, never a new provider.
+        if os.getenv("HERDTEAM_MODEL_" + role.upper().replace("-", "_")):
+            return None
+        kind = spec["kind"]
+        family = {("codex", "sol"): "astra", ("agy", "hydrogen"): "neon"}.get((kind, spec["model"]))
+        if not family or not spec.get("selected") or spec["model"] not in spec["selected"]:
+            return None
+        for other in self.roles.values():
+            model = other.get("selected")
+            if (other["kind"] == kind and other["model"] == family and model and family in model
+                    and model_ok(kind, model) and model != spec["selected"]):
+                stronger = dict(spec, model=family, selected=model)
+                if kind == "codex" and spec.get("effort") != "xhigh":
+                    stronger["effort"] = "high"
+                if not quota_for(stronger) and not usage_limit(stronger):
+                    return stronger
+        return None
+
+    def focused_checks(self, prefix, cycle, plan, head, writers, feedback):
+        """Fail fast on this delta. Passing this wave never authorizes delivery."""
+        gate = prefix + "-f"
+        if not any(k.startswith(gate + "-") for k in self.s["jobs"]):
+            clean(self.tree, head)
+        self.gate(prefix + " focused QA and review")
+        checks = plan.get("repair_checks") or (plan["checks"] if len(plan["checks"]) == 1 else [
+            "Run focused regressions for every repair group and affected interface. Record commands and results."])
+        focus = dict(previous_sha=cycle["previous_sha"], findings=feedback["groups"])
+        reviewers = [role for role, provider in REVIEW_WRITER.items() if provider in writers]
+        qa = dict(plan=dict(plan, checks=checks), focus=focus, verification_roles=["qa", *reviewers])
+        tasks = [(gate + "-qa", "qa", head, qa)]
+        tasks.extend((gate + "-" + role, role, head, dict(plan=plan, focus=focus)) for role in reviewers)
+        reports = self.wave(tasks)
+        return {role: reports[key] for key, role, _, _ in tasks}
+
+    def verify_round(self, prefix, cycle, plan, head, writers, changed, security, feedback):
+        if cycle:
+            focused = self.focused_checks(prefix, cycle, plan, head, changed, feedback)
+            if unresolved(self.s, prefix + "-f", focused):
+                return prefix + "-f", focused
+        qa_key = prefix + "-qa"
+        if qa_key not in self.s["jobs"]:
+            clean(self.tree, head)
+        self.gate(prefix + " QA")
+        reviewers = [role for role, provider in REVIEW_WRITER.items() if provider in writers]
+        if security:
+            reviewers.append("security")
+        context = dict(plan=plan, verification_roles=["qa", *reviewers])
+        qa = self.wave([(qa_key, "qa", head, context)])[qa_key]
+        reports = {"qa": qa}
+        if qa["status"] == "OK":
+            self.gate(prefix + " review")
+            full = self.wave([(f"{prefix}-{role}", role, head, dict(plan=plan, qa=qa)) for role in reviewers])
+            reports.update({role: full[f"{prefix}-{role}"] for role in reviewers})
+        return prefix, reports
+
+    def partial_report(self, attempt, head, feedback, qa, reviews, gate):
         path = self.root / f"partial-r{attempt}.md"
         retry = f"herdteam resume {self.s['id']} --repairs {max(DEFAULT_REPAIRS, attempt + 1)}"
         lines = [f"# Run {self.s['id']} · incomplete after round {attempt}", "",
@@ -2576,12 +2989,12 @@ class Team:
                     lines.append(f"- {job.get('repo', self.repo.name)} · {item['integrated']} {item['subject']}")
         lines += ["", "## Checks and reports", ""]
         for role, report in {"qa": qa, **reviews}.items():
-            result = self.s["jobs"][f"r{attempt}-{role}"]["result"]
+            result = self.s["jobs"][f"{gate}-{role}"]["result"]
             lines.append(f"- {role} · {report['status']} · {result}")
         lines += ["", "## Outstanding findings", ""]
         for i, group in enumerate(feedback["groups"], 1):
             previous = ", ".join(f"r{n}" for n in group["previous_rounds"])
-            lines += [f"### Finding {i}" + (f" · also seen in {previous}" if previous else ""), ""]
+            lines += [f"### Finding {i} · {group['severity']} · {group['id']}" + (f" · also seen in {previous}" if previous else ""), ""]
             for note, roles in group["notes"].items():
                 lines += [", ".join(roles), "", *("    " + line for line in note.splitlines()), ""]
         lines += ["## Continue in the original Herdr session", "", "    " + retry, ""]
@@ -2602,7 +3015,7 @@ class Team:
         if repairs is not None:
             require(repairs >= s["repairs"], f"Cannot reduce the saved repair limit of {s['repairs']}.")
             if repairs > s["repairs"]:
-                last = s["jobs"].get(f"r{s['repairs']}-qa")
+                last = s["jobs"].get(f"r{s['repairs']}-qa") or s["jobs"].get(f"r{s['repairs']}-f-qa")
                 if last and "reply" in last:
                     clean(self.tree, last["sha"])
                 self.note(f"Extending total repairs from {s['repairs']} to {repairs}.")
@@ -2618,22 +3031,31 @@ class Team:
         security = s["security"]
         writers = set()
         history = []
+        # Resume acknowledges a previous convergence pause. Never interrupt replay of older rounds.
+        previous_failures = {k for k, job in s["jobs"].items() if job.get("reply", {}).get("status") == "FAIL"}
         for attempt in range(1 + s["repairs"]):
             prefix = f"r{attempt}"
             key = f"{prefix}-lead"
             instructions = {k: self.roles[k]["mission"] for k in WRITERS}
+            cycle = s.get("repair_cycles", {}).get(prefix)
             if failed and key not in s["jobs"]:
                 clean(self.tree, head)
+                if cycle is None:
+                    cycle = self.start_repair(prefix, attempt, head, history)
                 self.note(f"Starting repair {attempt} of {s['repairs']}")
-            plan = self.wave([(key, "lead", head, dict(available_writers=instructions, original=original,
-                                                      failure=failed))])[key]
+            if cycle:
+                require(cycle["previous_sha"] == head, "Repair baseline changed")
+            lead_context = dict(available_writers=instructions, original=original, failure=failed,
+                                repair_guidance=cycle["guidance"] if cycle else [])
+            plan = self.wave([(key, "lead", head, lead_context)])[key]
             if original is None:
                 original = plan
             else:
                 require(all(set(original[k]) <= set(plan[k]) for k in ("acceptance", "checks")),
                         "Repair plan dropped original requirements")
             security |= plan["security"]
-            if "reply" not in s["jobs"].get(prefix + "-qa", {}):
+            if ("reply" not in s["jobs"].get(prefix + "-qa", {})
+                    and not any(k.startswith(prefix + "-f-") for k in s["jobs"])):
                 s["required"] = plan["checks"]
                 self.checkpoint()
                 if not self.ui:
@@ -2641,6 +3063,7 @@ class Team:
                 elif self.needs_approval(prefix + " plan"):
                     self.ui.show_plan(plan, prefix)
             self.gate(prefix + " plan")
+            changed = set()
             for index, wave in enumerate(plan["waves"]):
                 self.gate(f"{prefix} wave {index+1}")
                 base = head
@@ -2650,49 +3073,48 @@ class Team:
                     jobs.append((f"{prefix}-{a['role']}{suffix}", a))
                 self.wave([(tag, job["role"], base, dict(plan=plan, assignment=job, feedback=failed))
                            for tag, job in jobs])
-                writers.update(job_spec(self, s["jobs"][tag])["kind"] for tag, _ in jobs)
+                changed.update(job_spec(self, s["jobs"][tag])["kind"] for tag, _ in jobs)
+                writers.update(changed)
                 for tag, job in jobs:
                     head = self.integrate(tag, job, base, head)
-            qa_key = prefix + "-qa"
-            if qa_key not in s["jobs"]:
-                clean(self.tree, head)
-            self.gate(prefix + " QA")
-            qa = self.wave([(qa_key, "qa", head, dict(plan=plan))])[qa_key]
-            failed = None
-            reviews = {}
-            if qa["status"] == "FAIL":
-                failed = {"qa": qa}
-            else:
-                self.gate(prefix + " review")
-                reviewers = []
-                if "codex" in writers:
-                    reviewers.append("review")
-                if "agy" in writers:
-                    reviewers.append("review-codex")
-                if security:
-                    reviewers.append("security")
-                reports = self.wave([(f"{prefix}-{role}", role, head, dict(plan=plan, qa=qa))
-                                     for role in reviewers])
-                reviews = {role: reports[f"{prefix}-{role}"] for role in reviewers}
-                failed = {k: v for k, v in reviews.items() if v["status"] == "FAIL"}
+            gate, reports = self.verify_round(prefix, cycle, plan, head, writers, changed, security, failed)
+            qa = reports["qa"]
+            reviews = {k: v for k, v in reports.items() if k != "qa"}
+            failed = unresolved(s, gate, reports)
             if not failed:
+                require(gate == prefix, "Focused checks cannot authorize delivery.")
                 clean(self.tree, head)
                 self.gate("release notes")
-                context = dict(plan=plan, qa=qa, reviews=reviews)
+                context = dict(plan=plan, qa=qa, reviews=reviews, triage=s.get("triage", []))
                 if self.repositories:
                     context["targets"] = {name: path.name for name, path in self.targets(head).items()}
                 draft = self.wave([("release", "release", head, context)])["release"]
                 self.finish(head, plan, qa, reviews, draft)
                 return
-            failed = repair_feedback(failed, history, self.repositories or ())
-            history.append(failed["groups"])
+            groups = [g for g in gate_findings(s, gate, reports) if g["disposition"] == "open"]
+            for group in groups:
+                group["previous_rounds"] = [i for i, prior in enumerate(history)
+                                             if any(same_finding(group, old) for old in prior)]
+            failed = dict(groups=groups)
+            if qa["status"] == "FAIL":
+                failed["qa"] = qa
+            history.append(groups)
             repeated = sum(bool(g["previous_rounds"]) for g in failed["groups"])
             self.note(f"{prefix} · {len(failed['groups'])} finding groups, {repeated} recurring")
             if attempt == s["repairs"]:
                 clean(self.tree, head)
-                path, retry = self.partial_report(attempt, head, failed, qa, reviews)
+                path, retry = self.partial_report(attempt, head, failed, qa, reviews, gate)
                 raise RepairLimit(f"Repair limit reached ({attempt}/{s['repairs']}). No delivery produced.\n"
                                   f"Partial report: {path}\nTo allow more repairs: {retry}")
+
+            warning = convergence(history)
+            if groups and all(g["eligible"] for g in groups):
+                warning = "Only optional review findings remain"
+            if warning and any(f"{gate}-{role}" not in previous_failures for role, r in reports.items()
+                               if r["status"] == "FAIL"):
+                s["repair_pause"] = warning
+                self.checkpoint()
+                raise Stop(f"{warning}. Inspect /findings, use /guide TEXT or /triage, then /resume.")
 
     def targets(self, head):
         if not self.repositories:
@@ -2708,8 +3130,11 @@ class Team:
     def finish(self, head, plan, qa, reviews, draft):
         s = self.s
         clean(self.tree, head)
-        require(all(r["sha"] == head and r["status"] == "OK" for r in [qa, *reviews.values(), draft]),
-                "Evidence does not match the candidate")
+        gate = f"r{repair_state(s)[0]}"
+        require(qa["status"] == draft["status"] == "OK" and reviews
+                and all(r["sha"] == head and r["status"] in ("OK", "FAIL") for r in [qa, *reviews.values(), draft])
+                and verification_reports(s, gate) == dict(qa=qa, **reviews)
+                and gate_complete(s, gate) and not unresolved(s, gate, reviews), "Evidence does not match the candidate")
         trees = self.paths(self.tree)
         targets = self.targets(head)
         for name, tree in trees.items():
@@ -2725,6 +3150,7 @@ class Team:
                 report = draft["drafts"][name] if self.repositories else draft
                 self.write_draft(path, name, revision(head, name), report, qa, reviews)
             s["candidate"] = head
+            s.pop("repair_pause", None)
             self.checkpoint()
             session.latest = self
         if self.ui:
@@ -2747,6 +3173,11 @@ class Team:
                  "The supervisor verified a clean checkout and ran `git diff --check` successfully.",
                  "QA agent evidence follows. Remote CI has not been checked.", qa["coverage"]]
         body.extend(f"- {r['check']} — `{r['command']}` (exit {r['exit']}) — {r['evidence']}" for r in qa["results"])
+        if s.get("triage"):
+            body.append("## Operator decisions")
+            for event in s["triage"]:
+                body.append(f"- {event['gate']} · {event['id']} · {event['action']} · {event['reason']}")
+                body.extend("      " + display_text(note) for note in event["findings"])
         body.append("## Independent review")
         if s.get("same_provider"):
             body.append("Same-provider review · separate agents. Cross-provider coverage was reduced.")
@@ -3248,6 +3679,8 @@ def run_status(team):
         return "completed"
     if repair_state(s)[2]:
         return "exhausted"
+    if s.get("repair_pause"):
+        return "paused"
     if s.get("waiting"):
         return "blocked" if any("needs operator" in w for w in s["waiting"].values()) else "cooldown"
     for job in s["jobs"].values():
@@ -3492,6 +3925,9 @@ def status(team):
     show_approvals(s)
     used, _, exhausted = repair_state(s)
     print(f"Repairs started: {used}/{s['repairs']}")
+    if used:
+        print(timing_label(repair_timing(team)) or "Timing pending")
+        print("Inspect /repairs and /findings. Use /guide TEXT before the next repair.")
     if exhausted:
         partial = team.root / f"partial-r{used}.md"
         if partial.is_file():
@@ -4011,6 +4447,17 @@ HELP_TOPICS = {
         ("/queue run", "Start an idle queue or resume its active task.",
          "Tasks run in order. A blocker or failed verification holds the queue."),
     ]),
+    "repair": ("Repair progress, findings and guidance", [
+        ("/repairs [auto|fixed|--json]", "See trends, stage times and a one-round estimate.",
+         "Use /repairs fixed to keep writer models or /repairs auto to allow same-provider escalation on repeated failures."),
+        ("/findings [ID|--all|--json]", "Inspect open issues, related rounds and decisions.",
+         "Use /findings ID for evidence or /findings --all for earlier reviews, including resolved findings."),
+        ("/guide TEXT", "Give the next repair lead instructions in place.",
+         "Keep the current commits and requirements. Example  /guide Pair each numeric fix with a boundary test."),
+        ("/triage ID ACTION REASON", "Accept, defer or reopen a low-priority review finding.",
+         "While paused use /triage ID defer REASON, accept or reopen. Inspect /findings ID first. "
+         "Only P3 review findings qualify. QA and security remain required. Decisions appear in the draft."),
+    ]),
     "steer": ("Review changes to the current task", [
         ("/steer CHANGE", "Propose a change to the current task.",
          "Example  /steer Use UTC dates. Review the impact and confirm the revised plan before writing."),
@@ -4062,7 +4509,7 @@ HELP_TOPICS = {
     ]),
 }
 
-WAIT_COMMANDS = {"/preset", "/usage", "/providers", "/wait", "/retry", "/fallback", "/reassign", "/status", "/agents", "/permissions", "/repos", "/pause", "/stop", "/next",
+WAIT_COMMANDS = {"/guide", "/repairs", "/findings", "/preset", "/usage", "/providers", "/wait", "/retry", "/fallback", "/reassign", "/status", "/agents", "/permissions", "/repos", "/pause", "/stop", "/next",
                  "/queue", "/queue edit", "/queue move", "/queue cancel", "/steer", "/clarify",
                  "/steering", "/apply", "/withdraw", "/help", "/back"}
 
@@ -4115,7 +4562,11 @@ def next_actions(team, waiting=False, ui=True):
         return [("/steering", "Review the pending change and its decision.")]
     if state == "exhausted":
         return [(f"/resume {max(DEFAULT_REPAIRS, s['repairs'] + 1)}", "Raise the total repair limit and resume."),
-                ("/status", "Review failed checks and the partial report.")]
+                ("/findings", "Inspect failed checks and review priorities."),
+                ("/guide TEXT", "Direct the next repair from the current commits.")]
+    if s.get("repair_pause"):
+        return [("/findings", "Review the remaining blockers."), ("/guide TEXT", "Guide the next repair."),
+                ("/resume", "Continue with this candidate.")]
     if state == "running":
         return [("/watch" if ui else "/status", "Check progress in the active run."),
                 ("/agents", "Inspect assignments and handoffs.")]
@@ -4197,7 +4648,9 @@ def show_help(team, query="", *, ui=False, waiting=False, intro=False):
 
 def control_command(team, cmd, arg):
     rid = team.s["id"]
-    if cmd == "/preset":
+    if cmd in ("/repairs", "/findings", "/triage", "/guide"):
+        repair_command(existing(rid), cmd[1:], arg.strip())
+    elif cmd == "/preset":
         options = arg.split()
         require(len(options) <= 2 and options != ["reserve"], "Use /preset [NAME] [PERCENT].")
         name = options[0] if options and options[0] != "reserve" else None
@@ -5209,7 +5662,25 @@ def main(argv=None):
             action.add_argument("values", nargs="+")
             if name in ("fallback", "reassign"):
                 action.add_argument("--dry-run", action="store_true", help="Preview without saving")
+    for name, help_text in (("repairs", "Show trends and timing or set auto/fixed escalation"),
+                            ("guide", "Guide the next repair in place"),
+                            ("findings", "Inspect findings and decisions"),
+                            ("triage", "Record ID accept|defer|reopen REASON for an eligible finding")):
+        sub = cmds.add_parser(name, help=help_text)
+        sub.add_argument("id")
+        sub.add_argument("values", nargs="+" if name in ("guide", "triage") else "*")
+        if name in ("findings", "repairs"):
+            sub.add_argument("--json", action="store_true")
+        if name == "findings":
+            sub.add_argument("--all", action="store_true")
     args = cli.parse_args(argv)
+    if args.cmd in ("repairs", "guide", "findings", "triage"):
+        arg = " ".join(args.values)
+        if getattr(args, "json", False) or getattr(args, "all", False):
+            require(not arg and not (args.json and getattr(args, "all", False)), "Choose one output mode.")
+            arg = "--json" if args.json else "--all"
+        repair_command(Session(args.id).latest, args.cmd, arg)
+        return
     if args.cmd == "preset":
         if not args.id:
             require(args.agy_reserve is None and not args.dry_run and not args.scope, "Choose a session ID.")

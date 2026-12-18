@@ -216,6 +216,12 @@ herdteam run --auto --approve "Add a regression test and fix the date filter"
 
 Use `--auto` only with repositories you trust. HerdTeam requests session-only trust for each agent's verified checkout in Codex and Antigravity. Sign-in, provider policies and sensitive operations can still require attention. The supervisor and `herdteam status RUN_ID` identify blocked tabs and show the reason when Herdr reports it. See [automatic review](docs/Herdr-Team-Guide.md#automatic-review) for details.
 
+### Keep repairs focused
+
+Use `/help repair` in a session. Inspect the trend with `/repairs` and the outstanding checks with `/findings`. Send an instruction such as `/guide Add a boundary test for each reported failure` to the next repair lead. Your existing commits and original requirements stay in place.
+
+New repairs run targeted QA and review on the latest changes together. A failure can go straight back for repair. A passing candidate still needs full QA and review before delivery. HerdTeam pauses on repeated failures so you can inspect the evidence before spending more attempts. See [repair guidance and triage](docs/Herdr-Team-Guide.md#guide-a-repair).
+
 ### Continue after a repair limit
 
 New runs allow three repairs after the initial round. Use `--repairs 0` to stop at the first failed verification. If the limit runs out, inspect `partial-rN.md` in the run directory for candidate commits, check results and unresolved findings. To continue in the original Herdr space or workspace, replace `RUN_ID` with your run ID.
@@ -271,12 +277,16 @@ flowchart TD
     Lead --> Agy["Antigravity builds UI, tests or docs"]
     Codex --> Git["Integrate local commits"]
     Agy --> Git
-    Git --> QA["QA checks the integrated commit"]
+    Git --> Round{"Repair?"}
+    Round -->|No| QA["Full QA on the integrated commit"]
+    Round -->|Yes| Focus["Targeted QA and review"]
+    Focus -->|Clear| QA
+    Focus -->|Defect| Repair
     QA -->|Pass| Review["Cross-provider review"]
     QA -->|Defect| Repair["Bounded repair cycle"]
     Review -->|Changes requested| Repair
     Repair --> Lead
-    Review -->|Pass| Draft["Local branch and PR or MR draft"]
+    Review -->|Cleared| Draft["Local branch and PR or MR draft"]
 ```
 
 Codex leads by default. Use `--lead agy` to switch. Only assigned specialists launch. Each wave starts from a fixed commit per repository, with disjoint ownership for simultaneous edits. QA and review check the same set of commits. The [full guide](docs/Herdr-Team-Guide.md) covers model preferences, skills, approval gates, recovery and cleanup.
