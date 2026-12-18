@@ -300,11 +300,39 @@ In a session use `/resume --provider codex`, `/restart --provider agy`, `/contin
 
 ### Team settings
 
-Press **S** from the session list, including when empty, or run `herdteam team`. Use **/team** or `herdteam team SESSION_ID` for session and paused-run choices. Choose a scope, then use ↑ and ↓ to select a role, Enter to edit and Esc to cancel. If switching frontend from AGY to Codex, select a compatible model family or the CLI default. Check QA and review separately. The preview lists which roles still use AGY. Type `save` to confirm.
+Press **S** from the session list, including when empty, or run `herdteam team`. Use **/team** or `herdteam team SESSION_ID` for session and paused-run choices. Choose the scope to edit. Use ↑ and ↓ to highlight a role, then press Enter. Select a field to change its value. Switching provider replaces incompatible settings, so check the model family, reasoning effort and fallback before saving.
+
+| Key | In the editor |
+| --- | --- |
+| Enter | Open the highlighted role or field, or select a value |
+| Esc or Q in a menu | Go back one screen. Leaving a changed draft offers **Keep editing** and **Discard and go back** |
+| S in the role list | Review the draft, including changes across multiple roles |
+| `save` at confirmation | Save the draft and stay in the same editor. Esc keeps the draft without saving |
+
+An asterisk marks unsaved changes. Return to the role list to edit another role or save. Reset changes the draft and still requires confirmation. If another terminal saves first, reopen settings to load its changes.
 
 - Installation changes update the active `team.json` for future sessions. The default location is `~/.local/share/herdr-team/team.json`. The editor detects competing saves, keeps a `.bak` copy and asks before editing an external `HERDTEAM_CONFIG` file. Reset uses the installer’s saved defaults.
 - Session changes apply to future requests. A run override applies to unfinished work and repairs. Existing reports stay bound to their original candidate. Changing a setting never sends an agent prompt.
 - The editor is offline. A listed family is a preference, not a guarantee of availability. Inspect environment overrides before saving. Use `doctor` with the intended provider to check the installation.
+
+### Custom presets and the new-session default
+
+1. Open **Team settings → Custom presets → Create preset from a team**. You can also open **Create or edit custom presets** at the bottom of the session's `/preset` picker.
+2. Choose your base team, Balanced, Economy, Quality or an existing custom preset to copy. Name the copy, for example `night-shift`. Use 1–32 lowercase letters, digits, hyphens or underscores starting with a letter. The built-in names, `default` and `reserve` are reserved.
+3. Choose providers, compatible model families, Codex reasoning effort and quota fallback by role. Choose **AGY review reserve** for the threshold. Press **S** and review the changes. Type `save`. To revise the preset later, select its name in **Custom presets**.
+4. To use it automatically, go back to **Team settings → New-session default**, choose the preset, review provider access and confirm. Choose **Base team** to remove automatic preset selection. You can also select a built-in preset as the default.
+
+The active `team.json` stores `presets` and `default_preset` alongside your installation settings. Upgrades retain them. A custom preset copies routing and the AGY reserve. Missions, skills, repository access rules and the fallback budget still come from the team. Review your fallback choices because they can authorize another provider to receive project context.
+
+```sh
+herdteam preset
+herdteam run "Use the new-session default"
+herdteam run --preset night-shift "Use my saved team"
+herdteam run --preset default "Use the base team once"
+herdteam preset SESSION_ID night-shift --dry-run
+```
+
+The home screen preselects the configured default for **N**. The shell uses it for `run` and `demo` when you omit `--preset`. Existing sessions retain their own copies even when a shared preset changes. To adopt a new version, select it again with `/preset night-shift`. Selecting a custom preset takes its saved reserve unless you supply a percentage, for example `/preset night-shift 30`.
 
 ### Session presets and review reserve
 
@@ -324,7 +352,7 @@ Choose **Balanced** for feature work across repositories, **Economy** for a back
 
 Astra and Sol use Codex. Neon, Carbon and Hydrogen use AGY. The table shows the first choices in the shipped model families. The preset snapshots your model preferences when selected. Actual model availability, CLI defaults and explicit role environment overrides can affect resolution. Check `/providers` for the current run. Presets keep role missions, skills, repository restrictions, verification requirements and the saved fallback budget.
 
-**Provider access.** Selecting a preset allows the other provider to handle a role on quota exhaustion, except that lead and security ask for a decision. When cross-provider review is required, reviewers wait for their provider. Otherwise separate agents can review same-provider work after fallback. Both services may receive project context. Use mixed mode for automatic routing. A single-provider selection overrides the preset for that run.
+**Provider access.** Selecting a built-in preset allows the other provider to handle a role on quota exhaustion, except that lead and security ask for a decision. When cross-provider review is required, reviewers wait for their provider. Otherwise separate agents can review same-provider work after fallback. Both services may receive project context. Use mixed mode for automatic routing. A single-provider selection overrides the preset for that run.
 
 ```sh
 herdteam preset
@@ -344,7 +372,7 @@ New requests and pending queue items use the saved selection when they start. An
 
 The reserve is a preference for new assignments. It cannot guarantee a remaining balance because other sessions and active turns may spend quota between checks.
 
-- Presets start at **20%**. Without a preset the feature starts off. Set `routing.agy_review_reserve` in `team.json` to change the default for new sessions. A session percentage overrides it. Use whole percentages from 0 through 100, with 0 disabling proactive changes.
+- Built-in presets start at **20%**. Without a preset the feature starts off. Set `routing.agy_review_reserve` in `team.json` to change the default for new sessions. A session percentage overrides it. Use whole percentages from 0 through 100, with 0 disabling proactive changes.
 - In mixed mode a fresh percentage **below** the threshold in either the five-hour or weekly window of the selected AGY group can send a new task to Codex. At exactly 20% with a 20% reserve the task stays on AGY. Unknown groups, request counts and expired values do not trigger a move. Review and security retain access. An active turn is never moved for low quota.
 - A move requires a Codex fallback for that role, an eligible target and available fallback budget. It counts toward the normal per-job and per-run limits. If no eligible alternative exists, usable AGY capacity remains available. At zero the normal exhaustion rules take over. The reserve never creates a shared cooldown.
 - Inspect `/usage` for routing decisions. `/providers --json` includes the current preset, reserve, next request settings and history with the observed window and percentage.
