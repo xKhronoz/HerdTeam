@@ -81,6 +81,10 @@ Press **S** on the home screen or use `/team` in a session. Choose **Custom pres
 
 In **Team settings → New-session default**, choose which team to use for future sessions. Existing sessions keep their own settings. Run `herdteam preset` to see the default and available names. Use `--preset default` to start with the base team for one session. See [custom presets](docs/Herdr-Team-Guide.md#custom-presets-and-the-new-session-default) for examples.
 
+For explicit Codex models, HerdTeam loads the role's reasoning effort through [dedicated Codex profiles](docs/Herdr-Team-Guide.md#codex-reasoning-profiles) when supported. Your personal `config.toml` stays unchanged.
+
+If a reviewer stops without a handoff, inspect its tab with `/agents JOB`. A [provider policy hold](docs/Herdr-Team-Guide.md#when-a-provider-withholds-a-response) requires attention before retrying. It never counts as a passed review.
+
 ## Choose a session preset
 
 Press **P** on a session or type `/preset` inside it. **Balanced** keeps Astra for planning and security, **Economy** favors Sol and Hydrogen for routine work, and **Quality** uses Astra for more engineering tasks. The settings stay with that session. Use **Default** to return to your saved team.

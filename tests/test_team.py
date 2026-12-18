@@ -170,6 +170,8 @@ class WorkflowFixture(unittest.TestCase):
                                     "HERDTEAM_GITLAB_HOST": "",
                                     "HC_TERMINAL_ID": "", "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w7"}),
             patch.object(ht, "STATE", self.base / "runs"),
+            patch.dict(os.environ, {"CODEX_HOME": str(self.base / "codex")}),
+            patch.object(ht, "codex_file_profiles", return_value=True),
             patch.object(ht, "read_usage", side_effect=ht.Stop("offline fixture")),
             patch.object(ht, "model_catalog", return_value={"gpt-6.3-astra", "gemini-4-neon-high"}),
             patch.object(ht, "herdr", self.agents),
@@ -630,6 +632,9 @@ class WorkflowTests(WorkflowFixture):
             self.assertEqual(flags.count("--add-dir"), 1)
             self.assertFalse(any(x.startswith("--dangerously") for x in flags))
             if call[4] == "codex":
+                self.assertFalse(any("model_reasoning_effort" in v for v in flags))
+                if "--model" in flags:
+                    self.assertIn("--profile", flags)
                 self.assertEqual("--approve-for-me" in flags, auto)
                 self.assertEqual("--ask-for-approval" in flags, not auto)
                 self.assertEqual("--sandbox" in flags, not auto)
@@ -1456,6 +1461,9 @@ class DesktopTests(WorkflowFixture):
             if argv[0] == "codex":
                 self.assertIn("--no-daemon", argv)
                 self.assertIn("--approve-for-me", argv)
+                self.assertFalse(any("model_reasoning_effort" in v for v in argv))
+                if "--model" in argv:
+                    self.assertIn("--profile", argv)
                 self.assertTrue(any(v.startswith("projects=") for v in argv))
             else:
                 self.assertEqual(argv[-1], "--prompt-interactive")
@@ -1641,7 +1649,8 @@ class Validation(unittest.TestCase):
     def test_auto_keeps_model_effort_and_escapes_worktree_path(self):
         role = ht.route(ht.read(ht.CONFIG), {"gpt-6.3-astra"})["lead"]
         tree = Path('/tmp/James "quoted".项目/lead')
-        args = ht.flags(role, Path("/tmp/mail"), tree=tree, auto=True)
+        with patch.object(ht, "codex_file_profiles", return_value=False):
+            args = ht.flags(role, Path("/tmp/mail"), tree=tree, auto=True)
         self.assertEqual(args[:2], ["--model", "gpt-6.3-astra"])
         self.assertIn('model_reasoning_effort="high"', args)
         self.assertIn('projects={' + json.dumps(str(tree), ensure_ascii=False) + '={trust_level="trusted"}}', args)
