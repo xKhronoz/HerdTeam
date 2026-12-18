@@ -14,6 +14,7 @@ import re
 import select
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import termios
@@ -223,7 +224,17 @@ def routed(roles, mode):
     require(mode in MODES, "Choose mixed, codex or agy.")
     if mode == "mixed":
         return {k: dict(v) for k, v in roles.items()}
-    return {k: dict(provider_role(v, mode), fallback="wait") for k, v in roles.items()}
+    return {k: dict(transfer_role(v, mode, roles), fallback="wait") for k, v in roles.items()}
+
+
+def transfer_role(role, provider, roles):
+    spec = provider_role(role, provider)
+    # For a new AGY assignment, use a resolved model from the target family
+    # when possible so the usage check and the launched CLI agree on the pool.
+    if provider == "agy" and role["kind"] != provider:
+        spec["selected"] = next((r["selected"] for r in roles.values() if r["kind"] == provider
+                                 and r["model"] == spec["model"] and r.get("selected")), "")
+    return spec
 
 
 def selected_providers(roles):
@@ -641,6 +652,242 @@ def repair_feedback(failed, history, repositories=()):
     return feedback
 
 
+USAGE_TIMEOUT = 8
+USAGE_TTL = 60
+
+
+def read_usage(provider):
+    """Read one bounded response. Never capture CLI diagnostics, prompts or account credentials."""
+    codex = provider == "codex"
+    argv = ["codex", "app-server", "--listen", "stdio://"] if codex else ["agy", "usage", "--json"]
+    deadline = time.monotonic() + USAGE_TIMEOUT
+    with subprocess.Popen(argv, cwd=HOME, start_new_session=True, stdin=subprocess.PIPE if codex else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        buffer = bytearray()
+
+        def send(**message):
+            proc.stdin.write(json.dumps(message).encode() + b"\n")
+            proc.stdin.flush()
+
+        def receive(request_id=None):
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                if request_id is not None and b"\n" in buffer:
+                    line, _, tail = buffer.partition(b"\n")
+                    buffer[:] = tail
+                    if not line.strip():
+                        continue
+                    message = json.loads(line)
+                    if isinstance(message, dict) and message.get("id") == request_id and "method" not in message:
+                        require(isinstance(message.get("result"), dict), "Quota request unavailable")
+                        return message["result"]
+                    continue
+                if not select.select([proc.stdout], [], [], remaining)[0]:
+                    raise TimeoutError
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    require(request_id is None and proc.wait(timeout=remaining) == 0, "Quota command failed")
+                    return json.loads(buffer)
+                buffer.extend(chunk)
+                require(len(buffer) <= 1_000_000, "Oversized quota response")
+
+        try:
+            if not codex:
+                return receive()
+            send(id=1, method="initialize", params={"clientInfo": {"name": "herdteam", "version": "1.0"}})
+            receive(1)
+            send(method="initialized")
+            send(id=2, method="account/rateLimits/read", params={})
+            return receive(2)
+        finally:
+            if proc.poll() is None:
+                if proc.stdin:
+                    with contextlib.suppress(OSError):
+                        proc.stdin.close()
+                try:
+                    proc.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def reset_epoch(value):
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            value = dt.timestamp() if dt.tzinfo else None
+        except (OverflowError, ValueError, OSError):
+            return None
+    return value if type(value) in (float, int) and 0 < value < 253402300799 else None
+
+
+def usage_number(value, maximum):
+    return type(value) in (int, float) and 0 <= value <= maximum
+
+
+def agy_usage(payload):
+    """Only retain numeric allowances and known group/window identifiers."""
+    command_data = payload.get("command")
+    require(payload.get("status") == "SUCCESS" and isinstance(command_data, dict)
+            and command_data.get("name") == "usage", "AGY quota unavailable")
+    groups = {}
+    for group in command_data["data"]["groups"]:
+        for bucket in group["buckets"]:
+            match = re.fullmatch(r"(gemini|3p)-(5h|weekly)", str(bucket.get("id")))
+            if not match:
+                continue
+            pool, window = match.groups()
+            if bucket.get("window", window) != window:
+                continue
+            fraction, count = bucket.get("remaining_fraction"), bucket.get("remaining_amount")
+            remaining, units = None, None
+            if usage_number(fraction, 1):
+                remaining, units = fraction * 100, "percent"
+            elif usage_number(count, 10**18):
+                remaining, units = count, "requests"
+            groups.setdefault(pool, {"windows": {}})["windows"][window] = dict(
+                remaining=remaining, units=units, reset=reset_epoch(bucket.get("reset_time")))
+    return groups
+
+
+def codex_usage(payload):
+    """Use the default snapshot on older servers. Never collapse unrelated metered limits."""
+    by_id = payload.get("rateLimitsByLimitId") or {}
+    require(isinstance(by_id, dict), "Invalid Codex quota response")
+    snapshots = dict(by_id)
+    default = payload.get("rateLimits")
+    if isinstance(default, dict):
+        snapshots.setdefault(default.get("limitId") or "codex", default)
+    if payload.get("ordinaryUsageAllowed") is False:
+        snapshots.setdefault("codex", {})
+    groups = {}
+    for key, snapshot in snapshots.items():
+        if not isinstance(snapshot, dict) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,80}", key):
+            continue
+        windows = {}
+        for slot in ("primary", "secondary"):
+            value = snapshot.get(slot)
+            if not isinstance(value, dict):
+                continue
+            minutes = value.get("windowDurationMins")
+            name = slot
+            if type(minutes) is int and 0 < minutes < 10**7:
+                name = {300: "5h", 10080: "weekly"}.get(minutes, f"{minutes}m")
+            used = value.get("usedPercent")
+            windows[name if name not in windows else slot] = dict(
+                remaining=100 - used if usage_number(used, 100) else None,
+                units="percent", reset=reset_epoch(value.get("resetsAt")))
+        denied = snapshot.get("spendControlReached") is True or snapshot.get("rateLimitReachedType") in (
+            "rate_limit_reached", "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
+            "workspace_owner_usage_limit_reached", "workspace_member_usage_limit_reached")
+        groups[key] = dict(windows=windows, denied=denied)
+        if key == "codex" and "ordinaryUsageAllowed" in payload:
+            allowed = payload["ordinaryUsageAllowed"]
+            groups[key]["allowed"] = allowed if type(allowed) is bool else None
+    return groups
+
+
+def usage_group(spec, groups):
+    model = spec.get("selected", "").lower()
+    if spec["kind"] == "codex":
+        if model and model in groups:
+            return model
+        return "codex"
+    if model.startswith("gemini-"):
+        return "gemini"
+    if model.startswith(("claude-", "gpt-")):
+        return "3p"
+    # An unpinned CLI default may belong to either group.
+    default = os.getenv("HERDTEAM_AGY_GROUP")
+    return default if default in ("gemini", "3p") else None
+
+
+def update_usage_hold(current, previous, now):
+    """An elapsed deadline schedules a refresh. It is never evidence of recovery."""
+    windows = current["windows"]
+    empty = {name for name, w in windows.items() if w["remaining"] == 0}
+    denied = current.get("denied") or current.get("allowed") is False
+    if previous:
+        # If an exhausted window disappears, a healthy sibling cannot clear it.
+        empty.update(name for name in previous["windows"] if not windows.get(name, {}).get("remaining"))
+        if previous.get("needs_permission") and current.get("allowed") is not True:
+            denied = True
+        if not previous["windows"] and not current.get("allowed") and (
+                current.get("denied") is not False or not any(w["remaining"] for w in windows.values())):
+            denied = True
+    if empty or denied:
+        deadlines = [windows.get(name, {}).get("reset") for name in empty]
+        reset = max(deadlines) if deadlines and all(x and x > now for x in deadlines) else None
+        if not windows and previous:
+            reset = previous["reset"]
+        needs_permission = "allowed" in current or bool(previous and previous.get("needs_permission"))
+        current["hold"] = dict(windows=sorted(empty), reset=reset, needs_permission=needs_permission)
+    hold = current.get("hold")
+    if hold:
+        if hold["reset"] and hold["reset"] <= now:
+            hold["reset"] = None
+        checks = 0 if hold["reset"] or not previous else previous.get("checks", 0) + 1
+        hold["checks"] = checks
+        hold["next_check"] = hold["reset"] or (now + USAGE_TTL if checks < 3 else None)
+
+
+def usage_snapshot(provider, refresh=False):
+    """Share only sanitized windows across sessions. Keep slow I/O outside the session control lock."""
+    require(provider in PROVIDERS, "Unknown quota provider")
+    if os.getenv("HERDTEAM_USAGE", "auto") not in ("auto", provider):
+        return dict(status="disabled", groups={})
+    STATE.mkdir(parents=True, exist_ok=True)
+    path = STATE / f"usage-{provider}.json"
+    lock = path.with_suffix(".lock")
+    require(not lock.is_symlink(), "Invalid usage lock")
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        old = read(path) if path.exists() else {}
+        now = time.time()
+        if not refresh and old.get("observed", 0) <= now < old.get("next_check", 0):
+            return old
+        try:
+            payload = read_usage(provider)
+            groups = agy_usage(payload) if provider == "agy" else codex_usage(payload)
+            require(groups, "No recognized quota windows")
+            status = "ok"
+        except (Stop, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
+                subprocess.SubprocessError):
+            groups, status = {}, "unavailable"
+        now = time.time()
+        for key, previous in old.get("groups", {}).items():
+            if previous.get("hold"):
+                groups.setdefault(key, dict(windows={}))
+        for key, group in groups.items():
+            previous = old.get("groups", {}).get(key, {}).get("hold")
+            update_usage_hold(group, previous, now)
+        deadlines = [g["hold"]["reset"] for g in groups.values() if g.get("hold", {}).get("reset")]
+        result = dict(status=status, observed=now, groups=groups, next_check=min([now + USAGE_TTL, *deadlines]))
+        save(path, result)
+        return result
+
+
+def usage_limit(spec, refresh=False):
+    provider = spec["kind"]
+    snapshot = usage_snapshot(provider, refresh)
+    pool = usage_group(spec, snapshot["groups"])
+    groups = snapshot["groups"]
+    standard = groups.get("codex", {})
+    if provider == "codex" and (standard.get("allowed") is False or
+                                standard.get("hold", {}).get("needs_permission") and standard.get("allowed") is not True):
+        pool = "codex"
+    if pool is None and all(groups.get(p, {}).get("hold") for p in ("gemini", "3p")):
+        # Both documented AGY groups are empty. Re-evaluate as soon as either could recover.
+        pool = min(("gemini", "3p"), key=lambda p: groups[p]["hold"]["next_check"] or float("inf"))
+    hold = groups.get(pool, {}).get("hold")
+    if not hold:
+        return None
+    return dict(pool=f"{provider}/{pool}", kind="quota", source="usage", model="",
+                reset=hold["reset"], next_check=hold["next_check"])
+
+
 def quota_signal(record, spec, now):
     """Accept only typed runtime fields. Never scan the terminal, agent prose or mailbox for limits."""
     if not isinstance(record, dict):
@@ -664,14 +911,8 @@ def quota_signal(record, spec, now):
             kind = "throttle"
         else:
             continue
-        reset = item.get("reset_at")
-        if isinstance(reset, str):
-            try:
-                dt = datetime.fromisoformat(reset.replace("Z", "+00:00"))
-                reset = dt.timestamp() if dt.tzinfo else None
-            except (OverflowError, ValueError, OSError):
-                reset = None
-        if type(reset) not in (float, int) or not now < reset < 253402300799:
+        reset = reset_epoch(item.get("reset_at"))
+        if reset and reset <= now:
             reset = None
         retry = item.get("retry_after")
         if type(retry) in (float, int) and 0 < retry < 253402300799 - now:
@@ -755,35 +996,60 @@ def job_spec(team, job):
     return job.get("route") or team.roles[job["role"]]
 
 
-def provider_status(team, as_json=False):
+def show_usage(snapshots):
+    for provider, info in snapshots.items():
+        print(f"{provider} · {info['status']} · checked {when(info.get('observed'))}")
+        for pool, group in info["groups"].items():
+            for name, window in group["windows"].items():
+                amount = window["remaining"]
+                value = "unknown" if amount is None else f"{amount:.4g}" + (
+                    "%" if window["units"] == "percent" else " requests")
+                print(f"  {pool} · {name} · remaining {value} · reset {when(window['reset'])}")
+            if group.get("hold"):
+                hold = group["hold"]
+                print(f"  {pool} · held · reset {when(hold['reset'])} · next check {when(hold['next_check'])}")
+
+
+def provider_status(team, as_json=False, refresh=False, provider=None):
+    providers = selected_providers(team.roles) if team else PROVIDERS
+    if provider:
+        require(provider in providers, "Choose an enabled provider for this session.")
+        providers = (provider,)
+    snapshots = {p: usage_snapshot(p, refresh) for p in providers}
+    if not team:
+        if as_json:
+            print(json.dumps(dict(usage=snapshots)))
+        else:
+            show_usage(snapshots)
+        return
     s = team.s
     controls_data = read_controls(team)
     rows = {}
     for role, spec in team.roles.items():
         rows[role] = dict(provider=spec["kind"], model=spec.get("selected") or "default",
+                          pool=usage_group(spec, snapshots.get(spec["kind"], {}).get("groups", {})),
                           preferred=s.get("baseline", team.roles)[role]["kind"],
                           fallback=controls_data.get("policies", {}).get(s["id"], {}).get(role, spec.get("fallback", "wait")))
     jobs = {k: dict(provider=job_spec(team, v)["kind"], attempt=v.get("attempt", 1), phase=v["phase"],
                     model=job_spec(team, v).get("selected") or "default") for k, v in s["jobs"].items()}
     limits = {pool: dict(v, active=active_limit(v, time.time()), remaining=v.get("remaining"), units=v.get("units"))
               for pool, v in quotas().items()}
-    result = dict(run=s["id"], mode=s.get("mode", "mixed"), roles=rows, jobs=jobs, limits=limits,
+    result = dict(run=s["id"], mode=s.get("mode", "mixed"), roles=rows, jobs=jobs, limits=limits, usage=snapshots,
                   waiting=s.get("waiting", {}), queued=len(pending(controls_data)), history=s.get("routing_history", []),
                   decisions=[e for e in controls_data.get("provider_events", []) if e["run"] == s["id"]])
     if as_json:
         print(json.dumps(result, ensure_ascii=False))
         return
     print(f"Providers · {result['mode']} · {result['queued']} queued")
-    for p in PROVIDERS:
-        if p not in limits:
-            print(f"{p} · no provider-wide limit reported · remaining unknown · reset unknown")
+    show_usage(snapshots)
     for pool, v in limits.items():
         print(f"{pool} · {v['kind'] if v['active'] else 'expired'} · {v['source']} {when(v['observed'])}"
               f" · remaining {v['remaining'] if v['remaining'] is not None else 'unknown'} {v['units'] or ''}"
               f" · reset {when(v['reset'])} · next check {when(v['next_check']) if v['active'] else 'none'}")
     for name, row in rows.items():
         original = f" (default {row['preferred']})" if row["preferred"] != row["provider"] else ""
-        print(f"{name:15} {row['provider']}{original}  {row['model']}  · {row['fallback']}")
+        print(f"{name:15} {row['provider']}{original}  {row['model']}  · {row['fallback']}"
+              f"  · pool {row['pool'] or 'unknown'}")
     for key, job in jobs.items():
         if job["provider"] != rows[s["jobs"][key]["role"]]["provider"]:
             print(f"{key} · actual {job['provider']} · attempt {job['attempt']}")
@@ -847,7 +1113,7 @@ def provider_control(team, action, args):
                 require(len(args) == 1, "Use /retry JOB.")
             require(s.get("mode", "mixed") in ("mixed", target), "Change the whole-run provider first.")
             if preview:
-                spec = provider_role(team.roles[role], target)
+                spec = transfer_role(team.roles[role], target, team.roles)
                 old = job_spec(team, job) if job else team.roles[role]
                 print(f"{key} · {old['kind']} → {target} · {spec.get('selected') or 'CLI default'}")
                 if job:
@@ -1537,7 +1803,14 @@ class Team:
         spec = job_spec(self, job)
         signal = quota_signal(record, spec, time.time())
         if signal and not job.get("cooldown"):
-            record_limit(spec["kind"], signal)
+            # A turn may hit a limit between scheduled reads. Prefer a confirmed
+            # group-specific hold over a generic, provider-wide quota event.
+            live = None
+            if (signal["kind"] == "quota" and spec["kind"] in selected_providers(self.roles)
+                    and not quota_for(spec)):
+                live = usage_limit(spec, refresh=True)
+            if not live or (signal["reset"] or 0) > (live["reset"] or 0):
+                record_limit(spec["kind"], signal)
             job["cooldown"] = True
             self.checkpoint()
         return signal
@@ -1585,25 +1858,33 @@ class Team:
         reason = None
         spec = actual
         if transfer:
-            spec = provider_role(preferred, transfer["target"])
+            spec = transfer_role(preferred, transfer["target"], self.roles)
             reason = "operator transfer"
         elif job and (mode != "mixed" and mode != actual["kind"] or job.get("reroute")):
             spec = preferred
             reason = "operator selection"
         limit = quota_for(spec)
+        # Spending the final credits may still produce a valid turn. Never
+        # transfer a running job solely on the basis of an account snapshot.
+        if not limit and (reason or not job or job["phase"] != "sent" or job.get("cooldown")
+                          or job.get("check_pool")):
+            limit = usage_limit(spec)
         if limit and not reason and limit["kind"] == "quota" and mode == "mixed":
             if policy in PROVIDERS or policy.startswith("model:"):
                 tried = s.get("fallbacks", {}).get(key, [])
                 budget = s.get("routing", {}).get("max_fallbacks", 10)
                 used = sum(len(items) for items in s.get("fallbacks", {}).values())
-                alt = provider_role(preferred, policy) if policy in PROVIDERS else dict(preferred, selected=policy[6:])
+                alt = (transfer_role(preferred, policy, self.roles) if policy in PROVIDERS else
+                       dict(preferred, selected=policy[6:]))
                 if (used < budget and not tried and not quota_for(alt)
                         and (policy in PROVIDERS or limit["model"])
-                        and (alt["kind"], alt.get("selected")) != (actual["kind"], actual.get("selected"))):
+                        and (alt["kind"], alt.get("selected")) != (actual["kind"], actual.get("selected"))
+                        and not usage_limit(alt)):
                     self.authorize(role, alt, context)
                     reason, spec, limit = "approved fallback", alt, None
         if limit:
-            recheck_limit(limit)
+            if limit["source"] != "usage":
+                recheck_limit(limit)
             detail = (f"{limit['pool']} {limit['kind']} · reset {when(limit['reset'])}"
                       f" · next check {when(limit['next_check'])}")
             if policy in ("pause", "ask") or not limit["next_check"]:
@@ -1681,6 +1962,11 @@ class Team:
                         except (Stop, OSError, KeyError, ValueError, subprocess.TimeoutExpired):
                             record = {}
                         signal = self.observe_limit(job, record)
+                        # Only an idle/finished turn with no report is eligible for
+                        # account-based waiting. Permission prompts retain priority.
+                        status = record.get("status")
+                        state = status.get("state") if isinstance(status, dict) else record.get("state")
+                        job["check_pool"] = state in ("idle", "done") and not blocked_reason(record)
                         if blocked_reason(record) and not signal:
                             self.note(self.attention(job, blocked_reason(record)))
                             s["agent_blocked"] = True
@@ -1829,6 +2115,7 @@ class Team:
         else:
             require(data.get("findings") == [] if status == "OK" else strings(data.get("findings")),
                     f"Review status and findings disagree at {path}")
+        job.pop("check_pool", None)
         job.update(phase="returned", reply=data)
         self.checkpoint()
         return data
@@ -1963,6 +2250,9 @@ class Team:
                 s["repairs"] = repairs
                 self.checkpoint()
         self.note(f"Run {s['id']}  ·  {s['branch']}  ·  {self.root}")
+        for provider in selected_providers(self.roles):
+            if not quota_for({"kind": provider}):
+                usage_snapshot(provider)
         head = s["base"]
         failed = None
         original = None
@@ -3329,7 +3619,7 @@ HELP_TOPICS = {
         ("/providers", "Inspect routes, cooldowns and waiting jobs.",
          "Use /providers --json for machine-readable status and route history."),
         ("/usage", "Show reported limits and reset times.",
-         "Unknown means the provider has not supplied a usable value."),
+         "Use /usage --refresh for a fresh check. Unknown means the CLI supplied no usable value."),
         ("/fallback ROLE POLICY", "Approve a recovery policy for one role.",
          "Use /fallback frontend codex, model:ID, wait, ask or pause. Review needs its own approval."),
         ("/wait PROVIDER [SECONDS]", "Report a shared provider cooldown.",
@@ -3495,8 +3785,9 @@ def show_help(team, query="", *, ui=False, waiting=False, intro=False):
 def control_command(team, cmd, arg):
     rid = team.s["id"]
     if cmd in ("/usage", "/providers"):
-        require(arg in ("", "--json"), "Use --json or no argument.")
-        provider_status(existing(rid), arg == "--json")
+        flags = arg.split()
+        require(set(flags) <= {"--json", "--refresh"}, "Use --json or --refresh.")
+        provider_status(existing(rid), "--json" in flags, "--refresh" in flags)
     elif cmd in ("/fallback", "/reassign", "/wait", "/retry"):
         provider_control(team, cmd[1:], arg.split())
     elif cmd == "/next":
@@ -4107,10 +4398,13 @@ def main(argv=None):
     for syntax, description, _ in HELP_TOPICS["capacity"][1][1:]:
         name = help_key(syntax)[1:]
         action = cmds.add_parser(name, help=description)
-        action.add_argument("id")
         if name in ("usage", "providers"):
+            action.add_argument("id", nargs="?")
             action.add_argument("--json", action="store_true")
+            action.add_argument("--refresh", action="store_true", help="Refresh cached account quota now")
+            action.add_argument("--provider", choices=PROVIDERS, help="Query only this provider")
         else:
+            action.add_argument("id")
             action.add_argument("values", nargs="+")
             if name in ("fallback", "reassign"):
                 action.add_argument("--dry-run", action="store_true", help="Preview without saving")
@@ -4119,9 +4413,9 @@ def main(argv=None):
         team_editor(Session(args.id).latest if args.id else None)
         return
     if args.cmd in ("usage", "providers", "fallback", "wait", "retry", "reassign"):
-        team = Session(args.id).latest
+        team = Session(args.id).latest if args.id else None
         if args.cmd in ("usage", "providers"):
-            provider_status(team, args.json)
+            provider_status(team, args.json, args.refresh, args.provider)
         else:
             require(args.id in (team.s["id"], team.s.get("session_id")), "Choose the current run.")
             provider_control(team, args.cmd, args.values + (["--dry-run"] if getattr(args, "dry_run", False) else []))
