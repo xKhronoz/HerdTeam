@@ -78,11 +78,12 @@ class PresetTests(WorkflowFixture):
         with ht.controls(sid) as (_, data):
             data.update(default_provider="agy", session_roles={"backend": dict(team.roles["backend"], effort="low")})
         before = ht.read_controls(team)
-        with patch.object(ht, "settings_menu", return_value="balanced"), \
+        with patch.object(ht, "settings_menu", side_effect=["balanced", "future"]), \
                 patch("builtins.input", side_effect=["", "no"]):
             ht.preset_command(team, interactive=True)
         self.assertEqual(ht.read_controls(team), before)
-        with patch("builtins.input", side_effect=["/preset balanced 22", "save", "/back"]):
+        with patch.object(ht, "settings_menu", return_value="future"), \
+                patch("builtins.input", side_effect=["/preset balanced 22", "save", "/back"]):
             ht.session_console(sid, False)
         self.assertEqual(ht.session_plan(team.s, ht.read_controls(team))[1:], ("mixed", "balanced", 22))
         with patch.object(ht.sys.stdin, "isatty", return_value=True), \
@@ -93,6 +94,56 @@ class PresetTests(WorkflowFixture):
         self.assertEqual(ht.session_plan(team.s, ht.read_controls(team))[0]["backend"]["effort"], "low")
         ht.main(["preset", sid, "default"])
         self.assertEqual(ht.read_controls(team), before)
+
+    def test_scope_prompt_applies_to_paused_run_then_plain_resume(self):
+        team = ht.launch(self.args)
+        sid = team.s["id"]
+        with patch.object(ht, "settings_menu", return_value="current") as menu, \
+                patch("builtins.input", side_effect=["/preset balanced 22", "save", "/back"]):
+            ht.session_console(sid, False)
+        self.assertEqual([key for key, _ in menu.call_args.args[1]], ["future", "current"])
+        saved = ht.Session(sid).latest
+        self.assertEqual((saved.s["preset"], saved.s["reserve"]), ("balanced", 22))
+        self.assertFalse(self.agents.calls)
+        ht.main(["resume", sid])
+        done = ht.Session(sid).latest
+        self.assertTrue(done.s["candidate"])
+        self.assertEqual(done.roles["qa"]["kind"], "codex")
+        with patch.object(ht, "settings_menu", side_effect=AssertionError), \
+                patch("builtins.input", side_effect=["/preset economy 10", "save", "/back"]):
+            ht.session_console(sid, False)
+        self.assertEqual(ht.Session(sid).latest.s["preset"], "balanced")
+        self.assertEqual(ht.session_plan(done.s, ht.read_controls(done))[2:], ("economy", 10))
+        with self.assertRaisesRegex(ht.Stop, "completed"):
+            ht.main(["preset", sid, "quality", "--apply-current"])
+
+    def test_waiting_supervisor_applies_snapshot_at_checkpoint(self):
+        sid = ht.launch(self.args).s["id"]
+        with ht.locked_session(sid) as session:
+            team = session.latest
+            self.assertTrue(ht.running(team.root))
+            with patch.object(team, "ui", ht.Dashboard(team)), \
+                    patch.object(ht, "settings_menu", return_value="current"), \
+                    patch("builtins.input", side_effect=["/preset quality 32", "save"]):
+                ht.inspect_waiting(team)
+            self.assertEqual(ht.read_controls(team)["pending_preset"]["name"], "quality")
+            self.assertNotEqual(ht.Session(sid).latest.s.get("preset"), "quality")
+            team.execute()
+            self.assertEqual((team.s["preset"], team.s["reserve"]), ("quality", 32))
+            self.assertNotIn("pending_preset", ht.read_controls(team))
+            self.assertEqual(team.s["jobs"]["r0-backend"]["route"]["selected"], "gpt-6.3-astra")
+
+    def test_cli_scope_dry_run_future_and_current(self):
+        team = ht.launch(self.args)
+        sid = team.s["id"]
+        before = team.state.read_bytes()
+        ht.main(["preset", sid, "quality", "--apply-current", "--dry-run"])
+        self.assertFalse(ht.control_path(team).exists())
+        ht.main(["preset", sid, "quality", "--future-only"])
+        self.assertEqual(team.state.read_bytes(), before)
+        ht.main(["preset", sid, "quality", "--apply-current"])
+        self.assertEqual(ht.Session(sid).latest.s["preset"], "quality")
+        self.assertFalse(self.agents.calls)
 
     def test_explicit_mixed_resume_applies_preset_and_shows_future_separately(self):
         team = ht.launch(self.args)
@@ -124,7 +175,8 @@ class PresetTests(WorkflowFixture):
         def simultaneous(_):
             ht.main(["preset", sid, "economy"])
             return "save"
-        with patch("builtins.input", side_effect=simultaneous), self.assertRaisesRegex(ht.Stop, "Session changed"):
+        with patch.object(ht, "settings_menu", return_value="future"), \
+                patch("builtins.input", side_effect=simultaneous), self.assertRaisesRegex(ht.Stop, "Session changed"):
             ht.preset_command(team, "quality", 12, interactive=True)
         self.assertEqual(ht.read_controls(team)["preset"]["name"], "economy")
 
@@ -140,7 +192,7 @@ class PresetTests(WorkflowFixture):
     def test_home_shortcut_and_new_session_flags(self):
         team = ht.launch(self.args)
         with patch.object(ht, "home_key", side_effect=["p", "q"]), patch.object(ht, "preset_picker", return_value="quality"), \
-                patch("builtins.input", side_effect=["24", "save"]):
+                patch.object(ht, "settings_menu", return_value="future"), patch("builtins.input", side_effect=["24", "save"]):
             ht.home()
         self.assertEqual(ht.session_plan(team.s, ht.read_controls(team))[2:], ("quality", 24))
         frame = ht.home_frame(ht.session_rows(), 0, "", None, False, 80, 24)

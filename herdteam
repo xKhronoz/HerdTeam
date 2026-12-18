@@ -36,6 +36,7 @@ PROVIDERS = ("codex", "agy")
 MODES = ("mixed", *PROVIDERS)
 ROUTING_FIELDS = ("kind", "model", "effort", "fallback")
 REVIEW_WRITER = {"review": "codex", "review-codex": "agy"}
+REVIEW_ROLES = (*REVIEW_WRITER, "security")
 
 PRESETS = {
     "balanced": "Everyday features · Astra lead, Sol workers, Neon UI, Carbon review",
@@ -310,7 +311,10 @@ def preset_summary(s, data):
     _, mode, name, reserve = session_plan(s, data)
     current = f"{s.get('preset', 'default')} · {s.get('mode', 'mixed')} · AGY reserve {s.get('reserve', 0)}%"
     future = f"{name} · {mode} · AGY reserve {reserve}%"
-    return f"Run · {current}" + (f"\nNext request · {future}" if current != future else "")
+    pending_change = data.get("pending_preset", {})
+    applied = (f"\nPending for this run · {pending_change['name']}"
+               if pending_change.get("run") == s["id"] else "")
+    return f"Run · {current}" + applied + (f"\nNext request · {future}" if current != future else "")
 
 
 def selected_model(key, role, choices, ids, *, overrides=True):
@@ -1356,6 +1360,8 @@ class Dashboard:
             return "! Blocked", "1;33"
         if Path(job["result"]).is_file():
             return "◇ Report", "36"
+        if self.team.live_states.get(job["name"]) == "working":
+            return "● Working", "1;36"
         return ("● Waiting" if job["phase"] == "sent" else "● " + job["phase"].title()), "36"
 
     def show_plan(self, plan, prefix):
@@ -1433,7 +1439,9 @@ class Dashboard:
         if s.get("same_provider"):
             add("Same-provider review · separate agents", "33")
         if not compact:
-            add(f"{s['branch']}   ·   {team.runtime.upper()}   ·   {approvals}   ·   {gates}", "2")
+            routing = f"{s.get('preset', 'default')} · {s.get('mode', 'mixed')}"
+            details = f"{s['branch']} · {team.runtime.upper()} · {approvals} · {gates}"
+            add(f"{routing} · {details}" if live else details, "2")
             add()
         def count(number, noun):
             return f"{number} {noun}" + ("" if number == 1 else "s")
@@ -1608,6 +1616,8 @@ class Team:
         # The checkpoint includes validated reports from all previous rounds.
         self.s = read(self.state, limit=64_000_000)
         self.resuming = bool(self.s["jobs"])
+        self.resumed_reviews = self.pending_reviews()
+        self.live_states = {}  # Observations belong to this process, never to a saved checkpoint.
         # Older runs always belong to a TUI workspace.
         self.runtime = self.s.get("runtime", "tui")
         require(self.runtime in {"tui", "gui"}, "Unknown Herdr runtime")
@@ -1927,7 +1937,7 @@ class Team:
         return f"{job['name']} ({provider}, {job.get('pane', '-')}) blocked on {reason}. Check that tab."
 
     def diagnostics(self):
-        for job in self.s["jobs"].values():
+        for key, job in self.s["jobs"].items():
             if "reply" in job or not job.get("pane"):
                 continue
             try:
@@ -1940,6 +1950,10 @@ class Team:
                 reason = signal["kind"] if signal else blocked_reason(record)
                 if reason:
                     yield self.attention(job, reason)
+                elif job["role"] in REVIEW_ROLES and job["phase"] == "sent" and not path.exists():
+                    state = self.live_states.get(job["name"])
+                    if state in ("idle", "done"):
+                        yield f"{job['name']} · {state} without a report. If finished, close its tab and use /retry {key}."
             except (Stop, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError):
                 yield f"{job['name']} · live status unavailable. Check the agent tab."
 
@@ -1960,10 +1974,20 @@ class Team:
         return signal
 
     def agent_record(self, job):
+        name = job["name"]
+        self.live_states.pop(name, None)
         if self.runtime == "gui":
-            return gui_terminal(job["pane"], self.s["workspace"], job["tab"], job["tree"])
-        result = herdr("agent", "get", job["name"], timeout=3)
-        return result.get("agent", result)
+            record = gui_terminal(job["pane"], self.s["workspace"], job["tab"], job["tree"])
+        else:
+            result = herdr("agent", "get", name, timeout=3)
+            record = result.get("agent", result)
+        status = record.get("status")
+        self.live_states[name] = status.get("state") if isinstance(status, dict) else status or record.get("state")
+        return record
+
+    def pending_reviews(self):
+        return {key for key, job in self.s["jobs"].items()
+                if job.get("role") in REVIEW_ROLES and job.get("phase") == "sent" and "reply" not in job}
 
     def released(self, job):
         """A missing response or an idle prompt is not proof of a closed terminal."""
@@ -1973,10 +1997,22 @@ class Team:
             return False
         if self.runtime == "gui":
             terms = core("ls")["terminals"]
-            return all(t["address"] != job["pane"] and t.get("cwd") != job["tree"] for t in terms)
+            if not isinstance(terms, list):
+                return False
+            for term in terms:
+                if not isinstance(term, dict) or not nonempty(term.get("address")):
+                    return False
+                if term.get("state") in ("exited", "closed"):
+                    continue
+                labels = term.get("labels", {})
+                if (not isinstance(labels, dict) or not nonempty(term.get("cwd"))
+                        or term["address"] == job["pane"] or labels.get("herdr.tab") == job.get("tab", "")
+                        or Path(term["cwd"]).is_relative_to(job["tree"])):
+                    return False
+            return True
         listing = herdr("agent", "list", timeout=5)
         rows = listing.get("agents") if isinstance(listing, dict) else listing
-        return isinstance(rows, list) and all(isinstance(a, dict) and a.get("name")
+        return isinstance(rows, list) and all(isinstance(a, dict) and nonempty(a.get("name"))
                                               and a["name"] != job["name"] for a in rows)
 
     def authorize(self, role, spec, context):
@@ -1988,7 +2024,7 @@ class Team:
         if REVIEW_WRITER.get(role) == spec["kind"]:
             require(not rules.get("cross_provider"), f"{role} requires a different provider. Inspect /providers.")
 
-    def choose_route(self, key, role, context, data):
+    def choose_route(self, key, role, context, data, *, closed_review=False):
         s = self.s
         job = s["jobs"].get(key)
         preferred = self.roles[role]
@@ -2012,11 +2048,11 @@ class Team:
         # Spending the final credits may still produce a valid turn. Never
         # transfer a running job solely on the basis of an account snapshot.
         if not limit and (reason or not job or job["phase"] != "sent" or job.get("cooldown")
-                          or job.get("check_pool")):
+                          or job.get("check_pool") or closed_review):
             snapshot = usage_snapshot(spec["kind"])
             limit = snapshot_limit(spec, snapshot)
             if (not limit and not job and not reason and mode == "mixed" and spec["kind"] == "agy"
-                    and policy == "codex" and role not in (*REVIEW_WRITER, "security")):
+                    and policy == "codex" and role not in REVIEW_ROLES):
                 reserve = low_review_pool(spec, snapshot, s.get("reserve", 0))
         if not reason and mode == "mixed" and (reserve or limit and limit["kind"] == "quota"):
             if policy in PROVIDERS or policy.startswith("model:"):
@@ -2054,6 +2090,14 @@ class Team:
                 job.pop("cooldown")
             else:
                 reason = "cooldown recovery"
+        if closed_review and not reason:
+            if key not in self.resumed_reviews:
+                return None, f"needs operator · {key} closed without a report. Inspect /agents {key} and resume."
+            if s.get("retired", {}).get(key):
+                return None, f"needs operator · {key} closed again. Inspect /agents {key} before /retry {key}."
+            # Legacy jobs only save provider flags. Rebuild the contract for an isolated checkout.
+            spec = dict(preferred, **actual)
+            reason = "closed reviewer recovery"
         self.authorize(role, spec, context)
         if reason and job:
             if job["phase"] == "submitting":
@@ -2095,21 +2139,28 @@ class Team:
         s = self.s
         remaining = {k: (r, sha, ctx) for k, r, sha, ctx in tasks}
         replies, deadlines, polls = {}, {}, {}
+        review_hints, idle_since = {}, {}
         while remaining:
             check_controls(self)
             data = read_controls(self)
+            if data.get("pending_preset", {}).get("run") == s["id"]:
+                with controls(s["id"], s["id"]) as (_, data):
+                    check_controls(self, data)
+                    apply_pending_preset(self, data)
             waiting = {}
             progress = False
             running_jobs = sum(k in s["jobs"] and "reply" not in s["jobs"][k]
                                and k not in s.get("waiting", {}) for k in remaining)
             for key, (role, sha, context) in list(remaining.items()):
                 job = s["jobs"].get(key)
+                closed_review = False
                 if job:
                     target = context.get("assignment", {}).get("repo")
                     require(job["sha"] == revision(sha, target) and job.get("repo") == target
                             and job["role"] == role, f"Changed input for {key}")
                     path = Path(job["result"])
                     if "reply" in job or (path.exists() and read(path).get("status") != "BLOCKED"):
+                        review_hints.pop(key, None)
                         reply = self.collect_one(key, context.get("assignment"))
                         if reply is not None:
                             replies[key] = reply
@@ -2121,14 +2172,30 @@ class Team:
                         polls[key] = time.monotonic() + 10
                         try:
                             record = self.agent_record(job)
-                        except (Stop, OSError, KeyError, ValueError, subprocess.TimeoutExpired):
+                        except (Stop, OSError, KeyError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
                             record = {}
                         signal = self.observe_limit(job, record)
                         # Only an idle/finished turn with no report is eligible for
                         # account-based waiting. Permission prompts retain priority.
-                        status = record.get("status")
-                        state = status.get("state") if isinstance(status, dict) else record.get("state")
+                        state = self.live_states.get(job["name"])
                         job["check_pool"] = state in ("idle", "done") and not blocked_reason(record)
+                        if role in REVIEW_ROLES:
+                            review_hints.pop(key, None)
+                            if not record or state in ("closed", "exited"):
+                                try:
+                                    closed_review = self.released(job)
+                                except (Stop, OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired):
+                                    pass
+                                if not closed_review:
+                                    review_hints[key] = f"{key} · cannot verify the tab. Inspect /agents {key} before retrying."
+                            elif state in (None, "live", "unknown") and not blocked_reason(record) and not signal:
+                                review_hints[key] = f"{key} · turn status unknown. Check {job['name']} before retrying."
+                            if job["check_pool"] and not signal:
+                                idle_since.setdefault(key, time.monotonic())
+                                review_hints[key] = (f"{key} · {state} without a report. Inspect {job['name']}. "
+                                                     f"If finished, close the tab and use /retry {key}.")
+                            else:
+                                idle_since.pop(key, None)
                         if blocked_reason(record) and not signal:
                             self.note(self.attention(job, blocked_reason(record)))
                             s["agent_blocked"] = True
@@ -2138,7 +2205,10 @@ class Team:
                         waiting[key] = s["waiting"][key]
                     continue
                 try:
-                    spec, why = self.choose_route(key, role, context, data)
+                    spec, why = self.choose_route(key, role, context, data, closed_review=closed_review)
+                    if (not why and key in idle_since and key in s["jobs"]
+                            and time.monotonic() - idle_since[key] >= 10 and not Path(job["result"]).exists()):
+                        why = "needs operator · " + review_hints[key]
                 except Stop as error:
                     why = "needs operator · " + str(error)
                 if why:
@@ -2152,6 +2222,12 @@ class Team:
                     running_jobs += 1
                 needs_start = key not in s["jobs"]
                 if needs_start or job["phase"] in ("starting", "continuing", "held", "prepared"):
+                    if needs_start:
+                        review_hints.pop(key, None)
+                        idle_since.pop(key, None)
+                        polls.pop(key, None)
+                        deadlines.pop(key, None)
+                        self.resumed_reviews.discard(key)
                     self.dispatch(key, role, sha, context, spec)
                     job = s["jobs"][key]
                     progress = True
@@ -2163,7 +2239,7 @@ class Team:
                     self.collect_one(key, context.get("assignment"))
                 if key not in deadlines:
                     deadlines[key] = time.monotonic() + job.pop("remaining_seconds", 60 * s["minutes"])
-                    self.note(f"  Waiting for {job['name']}. Handle any questions in its tab.")
+                    self.note(review_hints.get(key) or f"  Waiting for {job['name']}. Handle any questions in its tab.")
                 if time.monotonic() >= deadlines[key]:
                     raise Stop(f"No report yet from {job['name']}. Check its tab. The task was not resent.")
             if waiting != s.get("waiting", {}):
@@ -2178,7 +2254,7 @@ class Team:
                 raise Stop(" · ".join(waiting.values()))
             self.waiting = True
             if self.ui:
-                self.ui.alerts = list(waiting.values())
+                self.ui.alerts = list(waiting.values()) + [v for k, v in review_hints.items() if k not in waiting]
                 self.ui.refresh()
             if self.ui and sys.stdin.isatty():
                 if select.select([sys.stdin], [], [], 2)[0]:
@@ -2224,7 +2300,13 @@ class Team:
             self.ui.alerts = []
             self.ui.event = f"Checking the report from {job['name']}"
             self.ui.refresh()
-        self.ready(job)
+        try:
+            self.ready(job)
+        except (Stop, OSError, KeyError, subprocess.TimeoutExpired):
+            # A reviewer can finish writing its report and close before collection.
+            # Still validate the candidate SHA, clean checkout and complete report below.
+            if job["role"] not in REVIEW_ROLES or job["phase"] != "sent" or not self.released(job):
+                raise
         data = read(path)
         start = job.get("commit", job["sha"])
         require(isinstance(data, dict) and data.get("sha") == start, f"Wrong result SHA at {path}")
@@ -2858,6 +2940,9 @@ def reconcile(team, data):
     # Registration in session.json is the commit point. Recover a lost control
     # write after either registering a child or recording its verified candidate.
     s = team.s
+    update = data.get("pending_preset")
+    if update and (update["run"] != s["id"] or s.get("candidate") or s.get("cleanup_started")):
+        data.pop("pending_preset")
     if s.get("queue_task"):
         task = find_item(data["tasks"], s["queue_task"])
         status = "done" if s.get("candidate") else "abandoned" if s.get("cleaned") else "running"
@@ -3332,6 +3417,7 @@ def watch(team):
             screen.refresh(watching=True)
             time.sleep(2)
             team = Team(team.root)
+            team.live_states = screen.team.live_states
             screen.team = team
             if dispatch_state(team, read_controls(team)) in {"paused", "stopped", "superseded"}:
                 break
@@ -3617,6 +3703,7 @@ def change_routes(team, mode, roles, *, preset=None, reserve=None):
     s["checked"] = list(checked)
     provider_summary(roles)
     s.setdefault("baseline", team.roles)
+    team.resumed_reviews.update(team.pending_reviews())
     for job in s["jobs"].values():
         role = job["role"]
         old = job_spec(team, job)
@@ -3629,6 +3716,18 @@ def change_routes(team, mode, roles, *, preset=None, reserve=None):
     s.update(mode=mode, roles=roles)
     team.roles = roles
     team.checkpoint()
+
+
+def apply_pending_preset(team, data):
+    """Only the supervisor holding this run's lock may replace its routes."""
+    update = data.get("pending_preset")
+    if not update or update["run"] != team.s["id"]:
+        return
+    require(update["revision"] == team.s.get("revision", 0), "Stale preset request. Select a preset again.")
+    change_routes(team, update["mode"], routed(update["roles"], update["mode"]),
+                  preset=update["name"], reserve=update["reserve"])
+    data.pop("pending_preset")
+    team.note(f"Applied {update['name']} to unfinished work. Completed reports were retained.")
 
 
 def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None, restart=False, drain=False,
@@ -3678,8 +3777,12 @@ def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None, 
                     require(repairs is None or repairs >= s["repairs"], "Cannot reduce the saved repair limit.")
                     base, _, preset, reserve = session_plan(s, data)
                     change_routes(team, provider, routed(base, provider), preset=preset, reserve=reserve)
-                    data.get("transfers", {}).pop(previous, None)
+                    data.pop("pending_preset", None)
+                    if provider != "mixed":
+                        data.get("transfers", {}).pop(previous, None)
                     data.get("policies", {}).pop(previous, None)
+                elif team.s["id"] == previous:
+                    apply_pending_preset(team, data)
                 provider = None
                 if team.s["id"] != previous:
                     stack.enter_context(supervisor_lock(team.root))
@@ -3806,9 +3909,9 @@ HELP_TOPICS = {
     "capacity": ("Team settings, providers and recovery", [
         ("/team", "Edit teams, custom presets and the new-session default.",
          "Choose Custom presets to copy or edit a team. Save several changes together. Esc goes back one screen."),
-        ("/preset [NAME] [PERCENT]", "Choose a team for future requests.",
-         "Try /preset balanced 20, /preset economy or /preset quality. Use /preset default to restore saved settings. "
-         "Use /preset reserve 0 to disable proactive routing."),
+        ("/preset [NAME] [PERCENT]", "Apply a team to future runs or include unfinished work.",
+         "Try /preset balanced 20. Choose the scope and save. Use /resume for a paused run. "
+         "Use /preset default to restore saved settings or /preset reserve 0 to disable proactive routing."),
         ("/providers", "Inspect routes, cooldowns and waiting jobs.",
          "Use /providers --json for machine-readable status and route history."),
         ("/usage", "Show reported limits and reset times.",
@@ -3842,7 +3945,7 @@ HELP_TOPICS = {
     ]),
 }
 
-WAIT_COMMANDS = {"/usage", "/providers", "/wait", "/retry", "/fallback", "/reassign", "/status", "/agents", "/permissions", "/repos", "/pause", "/stop", "/next",
+WAIT_COMMANDS = {"/preset", "/usage", "/providers", "/wait", "/retry", "/fallback", "/reassign", "/status", "/agents", "/permissions", "/repos", "/pause", "/stop", "/next",
                  "/queue", "/queue edit", "/queue move", "/queue cancel", "/steer", "/clarify",
                  "/steering", "/apply", "/withdraw", "/help", "/back"}
 
@@ -3977,7 +4080,12 @@ def show_help(team, query="", *, ui=False, waiting=False, intro=False):
 
 def control_command(team, cmd, arg):
     rid = team.s["id"]
-    if cmd in ("/usage", "/providers"):
+    if cmd == "/preset":
+        options = arg.split()
+        require(len(options) <= 2 and options != ["reserve"], "Use /preset [NAME] [PERCENT].")
+        name = options[0] if options and options[0] != "reserve" else None
+        preset_command(team, name, options[1] if len(options) == 2 else None, interactive=True)
+    elif cmd in ("/usage", "/providers"):
         flags = arg.split()
         require(set(flags) <= {"--json", "--refresh"}, "Use --json or --refresh.")
         provider_status(existing(rid), "--json" in flags, "--refresh" in flags)
@@ -4043,10 +4151,14 @@ def inspect_waiting(team):
                 if cmd in {"/help", "?"}:
                     show_help(team, arg, ui=True, waiting=True)
                 elif control_command(team, cmd, arg.strip()):
-                    if cmd in {"/pause", "/stop", "/steer", "/clarify", "/apply"}:
+                    if cmd in {"/pause", "/stop", "/steer", "/clarify", "/apply", "/preset"}:
                         return
                 elif not inspect_run(existing(team.s["id"]), cmd, arg.strip(), True):
                     print("Inspection only for run commands. Use /steer for corrections or /next for later.")
+            except KeyboardInterrupt:
+                if cmd != "/preset":
+                    raise
+                print("Preset unchanged.")
             except (Stop, OSError, ValueError, KeyError) as error:
                 print(display_text(error))
         line = command_input(team, "Supervisor > ")
@@ -4084,12 +4196,6 @@ def session_console(identifier, ui):
                 show_help(team, arg, ui=ui)
                 continue
             if inspect_run(team, cmd, arg, ui):
-                continue
-            if cmd == "/preset":
-                options = arg.split()
-                require(len(options) <= 2 and options != ["reserve"], "Use /preset [NAME] [PERCENT].")
-                name = options[0] if options and options[0] != "reserve" else None
-                preset_command(team, name, options[1] if len(options) == 2 else None, interactive=True)
                 continue
             if cmd == "/team":
                 require(not arg, "Use /team to open settings.")
@@ -4307,8 +4413,8 @@ def prompt_reserve(default):
     return reserve_percent(answer or default)
 
 
-def preset_command(team, name=None, reserve=None, *, interactive=False, dry_run=False):
-    """Preview the next request without changing the current run or querying providers."""
+def preset_command(team, name=None, reserve=None, *, interactive=False, dry_run=False, scope=None):
+    """Preview, then save session settings and optionally apply them to unfinished work."""
     s = team.s
     data = read_controls(team)
     _, _, current, _ = session_plan(s, data)
@@ -4316,6 +4422,9 @@ def preset_command(team, name=None, reserve=None, *, interactive=False, dry_run=
     if interactive and not name and reserve is None:
         name = preset_picker(current)
     changing = name is not None or reserve is not None
+    require(changing or scope is None, "Choose a preset or reserve before selecting a scope.")
+    if scope == "current":
+        require(not s.get("candidate"), "Run completed. Choose future runs only.")
     updated = dict(data)
     if name == "default":
         updated.pop("preset", None)
@@ -4345,21 +4454,52 @@ def preset_command(team, name=None, reserve=None, *, interactive=False, dry_run=
                 require(model_ok(role["kind"], override), f"Incompatible environment override for {key}.")
             print(f"    Environment override · {display_text(override)}")
     if not changing or dry_run:
+        if dry_run:
+            print("Preview · " + ("unfinished work and future runs" if scope == "current" else "future runs only"))
         return
     require(not s.get("cleaned") and not s.get("cleanup_started"), "Session has been cleaned.")
     if name and data.get("preset", {}).get("session_roles"):
         print("Selecting a preset replaces edits to the previous preset.")
-    print("Applies to future requests and queued tasks. The current run keeps its settings.")
+    rid = s["id"]
+    if interactive and scope is None and not s.get("candidate"):
+        scope = settings_menu(f"Apply {label} / {rid}", [
+            ("future", "Future runs only · keep this run unchanged"),
+            ("current", "Current unfinished run and future runs"),
+        ], "Completed reports stay pinned. Esc cancels.")
+    include_current = scope == "current"
+    if include_current:
+        print("Apply to unfinished work and future runs. Keep completed reports and replace run-specific routing overrides.")
+        for key, job in s["jobs"].items():
+            if job["phase"] == "sent" and "reply" not in job:
+                print(f"  {key} · check {job['name']} for an outstanding report before closing the tab.")
+    else:
+        print("Applies to future requests and queued tasks. The current run keeps its settings.")
     if interactive and not confirm_settings(False):
         print("Settings unchanged.")
         return
-    rid = s["id"]
-    with locked_session(rid), controls(rid, rid) as (session, latest):
-        require(latest == data and s == session.latest.s, "Session changed. Reopen presets.")
+    active = running(team.root)
+    lock = contextlib.nullcontext() if active else locked_session(rid)
+    with lock, controls(rid, rid) as (session, latest):
+        target = session.latest
+        require(latest == data and (active or s == target.s), "Session changed. Reopen presets.")
+        require(not target.s.get("cleanup_started") and not target.s.get("cleaned"), "Session has been cleaned.")
         latest.update(updated)
         if "preset" not in updated:
             latest.pop("preset", None)
+        if include_current:
+            require(not target.s.get("candidate"), "Run completed. Choose future runs only.")
+            require(not proposal(latest), "Resolve pending steering before changing the current run.")
+            latest["pending_preset"] = dict(run=rid, revision=s.get("revision", 0), roles=roles,
+                                            mode=mode, name=label, reserve=threshold)
+            latest.get("transfers", {}).pop(rid, None)
+            latest.get("policies", {}).pop(rid, None)
+            if not active:
+                apply_pending_preset(target, latest)
     print(f"Saved session preset · {label} · AGY reserve {threshold}%")
+    if include_current:
+        action = "restart" if data.get("hold") == "stop" else "resume"
+        print("Current run will apply it at the next scheduling checkpoint." if active else
+              f"Use /{action} or herdteam {action} {rid} to continue.")
 
 
 def confirm_settings(local_file):
@@ -4927,11 +5067,16 @@ def main(argv=None):
         action.add_argument("--provider", choices=MODES, help="Use mixed routing or one provider for this run")
     settings = cmds.add_parser("team", help="Edit role settings without launching agents")
     settings.add_argument("id", nargs="?")
-    preset = cmds.add_parser("preset", help="List presets or inspect and change a session's future requests")
+    preset = cmds.add_parser("preset", help="List presets or update a session and optionally its unfinished run")
     preset.add_argument("id", nargs="?")
     preset.add_argument("name", nargs="?", help="Built-in or custom preset, or 'default' for the base team")
     preset.add_argument("--agy-reserve", type=int, metavar="PERCENT", help="AGY review reserve from 0 to 100")
     preset.add_argument("--dry-run", action="store_true", help="Preview without saving")
+    scope = preset.add_mutually_exclusive_group()
+    scope.add_argument("--apply-current", dest="scope", action="store_const", const="current",
+                       help="Include the current unfinished run without launching agents")
+    scope.add_argument("--future-only", dest="scope", action="store_const", const="future",
+                       help="Leave the current run unchanged")
     for syntax, description, _ in HELP_TOPICS["capacity"][1]:
         name = help_key(syntax)[1:]
         if name in ("team", "preset"):
@@ -4950,15 +5095,18 @@ def main(argv=None):
     args = cli.parse_args(argv)
     if args.cmd == "preset":
         if not args.id:
-            require(args.agy_reserve is None and not args.dry_run, "Choose a session ID.")
+            require(args.agy_reserve is None and not args.dry_run and not args.scope, "Choose a session ID.")
             config = read(CONFIG)
             validate_team(config)
             print("New sessions ·", config.get("default_preset", "default"))
             for _, detail in preset_options(config):
                 print(detail)
-            print("Use herdteam preset SESSION_ID NAME [--agy-reserve PERCENT] [--dry-run]")
+            print("Use herdteam preset SESSION_ID NAME [--apply-current | --future-only] [--dry-run]")
             return
-        preset_command(Session(args.id).latest, args.name, args.agy_reserve, dry_run=args.dry_run)
+        team = Session(args.id).latest
+        ask = (terminal_ui() and sys.stdin.isatty() and args.scope is None and not args.dry_run
+               and (args.name is not None or args.agy_reserve is not None) and not team.s.get("candidate"))
+        preset_command(team, args.name, args.agy_reserve, dry_run=args.dry_run, scope=args.scope, interactive=ask)
         return
     if args.cmd == "team":
         team_editor(Session(args.id).latest if args.id else None)

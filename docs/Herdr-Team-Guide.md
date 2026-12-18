@@ -359,14 +359,23 @@ herdteam preset
 herdteam run --preset balanced --agy-reserve 20 "Add CSV export"
 herdteam preset SESSION_ID
 herdteam preset SESSION_ID economy --dry-run
-herdteam preset SESSION_ID economy
+herdteam preset SESSION_ID economy --future-only
+herdteam preset SESSION_ID economy --apply-current
+herdteam resume SESSION_ID
 herdteam preset SESSION_ID --agy-reserve 30
 herdteam preset SESSION_ID default
 ```
 
-The shell command saves an explicit selection directly. Preview it with `--dry-run`. The session prompt accepts `/preset quality 25`, `/preset reserve 10` or `/preset default`. Setting a percentage alone keeps role edits. Choosing a named preset replaces edits to the previous preset. **Default** restores the underlying session settings. The installation and other sessions stay unchanged.
+In an interactive terminal, the shell command asks where to apply a change if the run is unfinished. Use `--future-only` or `--apply-current` to save directly. Scripts default to future runs only. Preview either choice with `--dry-run`. The session prompt accepts `/preset quality 25`, `/preset reserve 10` or `/preset default`. Setting a percentage alone keeps role edits. Choosing a named preset replaces edits to the previous preset. **Default** restores the underlying session settings. The installation and other sessions stay unchanged.
 
-New requests and pending queue items use the saved selection when they start. An ordinary resume or steering revision retains the current run. To apply the saved team to unfinished work, inspect existing agents first, then use `/resume --provider mixed`. This explicitly reapplies the session routes and clears run-specific transfer and fallback overrides. Completed handoffs remain pinned.
+When a run is unfinished, choose a scope before confirming with `save`.
+
+- **Future runs only** keeps the current run's routing. New requests and pending queue items pick up the preset when they start. Completed runs always use this scope.
+- **Current unfinished run and future runs** also applies the team and reserve to unfinished work. It replaces run-specific routing overrides, including pending transfers. Completed reports, commits and repair progress stay in place.
+
+For a paused run, make the change in the original Herdr workspace and use `/resume`. If you used `/stop`, use `/restart`. Saving alone does not launch agents. During a run, press Enter on the dashboard and type `/preset`. The supervisor picks up the selection at its next scheduling checkpoint. The live dashboard shows the applied preset and routing mode on wide screens. **Working** means Herdr reported an active turn. **Waiting** alone only means that a report is outstanding. Check `/providers` for the current routes.
+
+You can still use `/resume --provider mixed` to restore the session routes. This clears run-specific fallback overrides and honors explicit job retries and reassignments. A role can stay on the same provider and model. A live agent must finish or close before a replacement can start.
 
 #### How the AGY reserve works
 
@@ -441,6 +450,8 @@ Append `--dry-run` to `fallback` or `reassign` to preview the change. You can us
 ```
 
 The example requires cross-provider review and caps automatic transfers per run. The cap counts assignments, not monetary cost. Shared roles must be eligible for every selected repository. Under these example restrictions a cross-provider review covering `web` may have to wait. Without stricter rules, choosing a single provider or authorizing a same-provider reviewer keeps separate tabs, checkouts and mailboxes for writing, QA and review. The draft identifies reduced provider diversity.
+
+**Missing review report.** Use `/agents r2-review` with the job ID shown on your dashboard. Check the tab for a question or an active turn. If the reviewer finished without a report, close its tab and resume. On resume or when applying routes, HerdTeam can replace a confirmed closed review or security agent once in a fresh checkout. It still checks quota, provider policy and the candidate commit. A valid report that arrives first takes precedence. An idle prompt or a failed status query alone cannot trigger a replacement. If another attempt closes without a report, inspect it before using `/retry r2-review` or `/reassign r2-review codex`. Resume if paused.
 
 **Interrupted work.** Inspect the original tab and mailbox first. Close the earlier agent before handing off. A verified report wins over a pending transfer. An ambiguous submission requires inspection and is never automatically resent. A replacement starts from pinned commits, including completed increments, in a fresh checkout. Uncommitted edits stay in the old checkout for manual recovery and are excluded from the replacement. Late reports from retired attempts cannot pass the gate. Cleanup still checks their worktrees for retained changes.
 

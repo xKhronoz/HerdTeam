@@ -1328,6 +1328,85 @@ class DesktopTests(WorkflowFixture):
         self.assertNotIn(args[0], ("herdr", "herdr-app", "hc", "herdr-core"))
         return self.command(*args, **kwargs)
 
+    def missing_reviewer(self):
+        team = ht.launch(self.args)
+        team.dispatch("r2-review", "review", team.s["base"], {})
+        job = team.s["jobs"]["r2-review"]
+        Path(job["result"]).unlink()
+        return ht.Team(team.root), job
+
+    def test_mixed_resume_replaces_only_closed_legacy_review(self):
+        team = self.launch_cli("run", "--security", "greet")
+        wave = team.wave
+
+        def interrupt(tasks):
+            if tasks[0][0] == "release":
+                raise ht.Stop("before release")
+            return wave(tasks)
+
+        with patch.object(team, "wave", side_effect=interrupt), self.assertRaisesRegex(ht.Stop, "before release"):
+            team.execute()
+        job = team.s["jobs"]["r0-review"]
+        job.pop("reply")
+        job.pop("attempt", None)
+        job.pop("route", None)
+        job["phase"] = "sent"
+        self.terms.pop(job["pane"])
+        Path(job["result"]).unlink()
+        team.checkpoint()
+        count = len(self.launches)
+        ht.main(["resume", team.s["id"], "--provider", "mixed"])
+        saved = ht.Session(team.s["id"]).latest.s
+        fresh = saved["jobs"]["r0-review"]
+        self.assertEqual(fresh["attempt"], 2)
+        self.assertNotEqual(fresh["tree"], job["tree"])
+        self.assertNotEqual(fresh["result"], job["result"])
+        self.assertEqual(fresh["reply"]["sha"], saved["candidate"])
+        self.assertEqual(len(self.launches), count + 2)
+        for key in ("r0-qa", "r0-review-codex", "r0-security"):
+            self.assertEqual(saved["jobs"][key]["reply"], team.s["jobs"][key]["reply"])
+
+    def test_working_reviewer_and_applied_preset_visible_only_with_live_evidence(self):
+        team, job = self.missing_reviewer()
+        team.s.update(preset="balanced", mode="mixed")
+        screen = ht.Dashboard(team)
+        self.assertEqual(screen.verdict(job)[0], "● Waiting")
+        self.assertEqual(list(team.diagnostics()), [])
+        self.assertEqual(screen.verdict(job)[0], "● Working")
+        self.assertIn("balanced · mixed", screen.render(120, 28))
+        self.terms.pop(job["pane"])
+        self.assertTrue(list(team.diagnostics()))
+        self.assertEqual(screen.verdict(job)[0], "● Waiting")
+
+    def test_idle_or_unverified_reviewer_not_duplicated(self):
+        team, job = self.missing_reviewer()
+        self.terms[job["pane"]]["status"] = dict(state="idle")
+        clock = [0]
+        with patch.object(ht.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(ht.time, "sleep", side_effect=lambda _: clock.__setitem__(0, clock[0] + 11)), \
+                self.assertRaisesRegex(ht.Stop, "/retry r2-review"):
+            team.collect("r2-review")
+        self.terms.pop(job["pane"])
+        with patch.object(team, "released", side_effect=ht.Stop("offline")), \
+                patch.object(ht.time, "sleep", side_effect=ht.Stop("waiting")), \
+                self.assertRaisesRegex(ht.Stop, "waiting"):
+            team.collect("r2-review")
+        self.assertEqual(len(self.launches), 1)
+
+    def test_closed_reviewer_existing_report_still_validated(self):
+        team = ht.launch(self.args)
+        team.dispatch("r2-review", "review", team.s["base"], {})
+        job = team.s["jobs"]["r2-review"]
+        self.terms.pop(job["pane"])
+        path = Path(job["result"])
+        report = ht.read(path)
+        ht.save(path, dict(report, sha="wrong"))
+        with self.assertRaisesRegex(ht.Stop, "Wrong result SHA"):
+            ht.Team(team.root).collect("r2-review")
+        ht.save(path, report)
+        self.assertEqual(ht.Team(team.root).collect("r2-review"), report)
+        self.assertEqual(len(self.launches), 1)
+
     def test_gui_workspace_selection_and_cleanup(self):
         self.workspace()
         ht.git(self.base, "init", "unselected")

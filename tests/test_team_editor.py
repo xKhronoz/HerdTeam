@@ -122,7 +122,7 @@ class TeamEditorTests(WorkflowFixture):
     def test_session_picker_manages_custom_presets_and_returns_after_save(self):
         team = ht.launch(self.args)
         with patch.object(ht, "settings_menu", side_effect=[
-                ":manage", ":new", "balanced", "quality", ":save", BACK, BACK, "deploy"]), \
+                ":manage", ":new", "balanced", "quality", ":save", BACK, BACK, "deploy", "future"]), \
                 patch("builtins.input", side_effect=[KeyboardInterrupt, "deploy", "edit", "save", "", "save"]):
             ht.preset_command(team, interactive=True)
         self.assertEqual(ht.read_controls(team)["preset"]["name"], "deploy")

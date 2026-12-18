@@ -88,10 +88,14 @@ Press **P** on a session or type `/preset` inside it. **Balanced** keeps Astra f
 ```sh
 herdteam run --preset balanced --agy-reserve 20 "Add CSV export"
 herdteam preset SESSION_ID quality --dry-run
-herdteam preset SESSION_ID quality
+herdteam preset SESSION_ID quality --future-only
+herdteam preset SESSION_ID quality --apply-current
+herdteam resume SESSION_ID
 ```
 
-Built-in presets enable approved provider fallbacks. Below 20% remaining in either AGY window, new eligible tasks can move to Codex to save AGY for review. Use `/preset reserve 0` to turn this off for future requests. Existing runs keep their settings. See [session presets and review reserve](docs/Herdr-Team-Guide.md#session-presets-and-review-reserve) for role choices, evidence and limits.
+When a run is unfinished, choose **Future runs only** or **Current unfinished run and future runs**, then type `save`. For a paused run, use `/resume` in the original Herdr workspace. From a running dashboard, press Enter and use `/preset`. The supervisor applies the change at its next scheduling checkpoint. Completed reports stay in place.
+
+Built-in presets enable approved provider fallbacks. Below 20% remaining in either AGY window, new eligible tasks can move to Codex to save AGY for review. Use `/preset reserve 0` to turn this off for the scope you choose. See [session presets and review reserve](docs/Herdr-Team-Guide.md#session-presets-and-review-reserve) for role choices, evidence and limits.
 
 ## When one provider runs out of quota
 
