@@ -306,6 +306,57 @@ Press **S** from the session list, including when empty, or run `herdteam team`.
 - Session changes apply to future requests. A run override applies to unfinished work and repairs. Existing reports stay bound to their original candidate. Changing a setting never sends an agent prompt.
 - The editor is offline. A listed family is a preference, not a guarantee of availability. Inspect environment overrides before saving. Use `doctor` with the intended provider to check the installation.
 
+### Session presets and review reserve
+
+Choose **Balanced** for feature work across repositories, **Economy** for a backlog of routine changes, or **Quality** for a difficult migration or a high-impact change. Press **N** to select a preset when starting a session. On an existing session press **P**, type `/preset`, or open **Preset** in `/team`. Review the proposed routes and type `save` to confirm. Esc cancels the picker.
+
+| Role | Balanced | Economy | Quality |
+| --- | --- | --- | --- |
+| Lead | Astra high | Sol high | Astra high |
+| Backend and platform | Sol high | Sol medium | Astra high |
+| Frontend | Neon high | Hydrogen medium | Neon high |
+| Tests and QA | Sol medium | Sol medium | Sol high |
+| Documentation | Hydrogen medium | Hydrogen medium | Hydrogen medium |
+| Review of Codex work | Carbon high | Carbon high | Neon high |
+| Review of AGY work | Sol high | Sol high | Astra high |
+| Security when required | Astra high | Sol high | Astra xhigh |
+| Release | Sol medium | Sol medium | Sol medium |
+
+Astra and Sol use Codex. Neon, Carbon and Hydrogen use AGY. The table shows the first choices in the shipped model families. The preset snapshots your model preferences when selected. Actual model availability, CLI defaults and explicit role environment overrides can affect resolution. Check `/providers` for the current run. Presets keep role missions, skills, repository restrictions, verification requirements and the saved fallback budget.
+
+**Provider access.** Selecting a preset allows the other provider to handle a role on quota exhaustion, except that lead and security ask for a decision. When cross-provider review is required, reviewers wait for their provider. Otherwise separate agents can review same-provider work after fallback. Both services may receive project context. Use mixed mode for automatic routing. A single-provider selection overrides the preset for that run.
+
+```sh
+herdteam preset
+herdteam run --preset balanced --agy-reserve 20 "Add CSV export"
+herdteam preset SESSION_ID
+herdteam preset SESSION_ID economy --dry-run
+herdteam preset SESSION_ID economy
+herdteam preset SESSION_ID --agy-reserve 30
+herdteam preset SESSION_ID default
+```
+
+The shell command saves an explicit selection directly. Preview it with `--dry-run`. The session prompt accepts `/preset quality 25`, `/preset reserve 10` or `/preset default`. Setting a percentage alone keeps role edits. Choosing a named preset replaces edits to the previous preset. **Default** restores the underlying session settings. The installation and other sessions stay unchanged.
+
+New requests and pending queue items use the saved selection when they start. An ordinary resume or steering revision retains the current run. To apply the saved team to unfinished work, inspect existing agents first, then use `/resume --provider mixed`. This explicitly reapplies the session routes and clears run-specific transfer and fallback overrides. Completed handoffs remain pinned.
+
+#### How the AGY reserve works
+
+The reserve is a preference for new assignments. It cannot guarantee a remaining balance because other sessions and active turns may spend quota between checks.
+
+- Presets start at **20%**. Without a preset the feature starts off. Set `routing.agy_review_reserve` in `team.json` to change the default for new sessions. A session percentage overrides it. Use whole percentages from 0 through 100, with 0 disabling proactive changes.
+- In mixed mode a fresh percentage **below** the threshold in either the five-hour or weekly window of the selected AGY group can send a new task to Codex. At exactly 20% with a 20% reserve the task stays on AGY. Unknown groups, request counts and expired values do not trigger a move. Review and security retain access. An active turn is never moved for low quota.
+- A move requires a Codex fallback for that role, an eligible target and available fallback budget. It counts toward the normal per-job and per-run limits. If no eligible alternative exists, usable AGY capacity remains available. At zero the normal exhaustion rules take over. The reserve never creates a shared cooldown.
+- Inspect `/usage` for routing decisions. `/providers --json` includes the current preset, reserve, next request settings and history with the observed window and percentage.
+
+#### Evidence behind the defaults
+
+These recommendations use published data available on 18 December 2026. They estimate tradeoffs for a paid Google AI Pro and ChatGPT Pro 100 setup. The presets have no measured end-to-end speed or quality ranking on your repositories.
+
+- [OpenAI’s rate card](https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business) lists GPT-6.2 Sol at one quarter of the GPT-6.3 Astra standard credit rate per token. [Pro 100](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers) shares its weekly allowance with ChatGPT. Economy keeps routine engineering on Sol.
+- [OpenAI’s Astra evaluation](https://openai.com/index/introducing-gpt-6-3-astra/) reports 67.3% for Astra on Terminal-Bench 4.1. [Google DeepMind’s comparison](https://deepmind.google/models/gemini/) reports 65.2% for Neon and 61.5% for Sol on its adjusted evaluation. Harnesses and settings differ. Quality assigns more complex engineering to Astra and review of Codex work to Neon.
+- [Google’s model guide](https://antigravity.google/docs/models/) recommends Hydrogen for routine maintenance and Neon or Carbon for complex tasks. [Google AI Pro](https://antigravity.google/docs/plans/?app=antigravity) shares Gemini capacity across these models, with five-hour and weekly limits. The 20% reserve is a starting point chosen for HerdTeam. Adjust it after observing your review workload.
+
 ### Automatic quota checks
 
 Use these read-only commands without an open session. They do not submit model prompts, consume reset credits or change billing settings.
@@ -438,7 +489,7 @@ Finish any runs that used the older, single-commit report format before upgradin
 
 A session is a sequence of development requests. Each request creates a run. The first run ID is also the permanent session ID. Each run has an initial round and its own repairs, worktrees, verification reports and drafts.
 
-Open the home screen with `herdteam` in a UTF-8 terminal. Use the arrow keys or J/K to select a session. Enter opens the prompt. Press / to search, F to filter by status, L to toggle the current project, S for team settings, N to start work in the current directory, A to rename, H for history, R to resume, C to continue, W to watch and Q to quit.
+Open the home screen with `herdteam` in a UTF-8 terminal. Use the arrow keys or J/K to select a session. Enter opens the prompt. Press / to search, F to filter by status, L to toggle the current project, S for team settings, P to choose a session preset, N to start work in the current directory, A to rename, H for history, R to resume, C to continue, W to watch and Q to quit.
 
 | Command | Behavior |
 | --- | --- |

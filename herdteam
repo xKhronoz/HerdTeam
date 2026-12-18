@@ -37,6 +37,12 @@ MODES = ("mixed", *PROVIDERS)
 ROUTING_FIELDS = ("kind", "model", "effort", "fallback")
 REVIEW_WRITER = {"review": "codex", "review-codex": "agy"}
 
+PRESETS = {
+    "balanced": "Everyday features · Astra lead, Sol workers, Neon UI, Carbon review",
+    "economy": "Long queues · Sol and Hydrogen for routine changes",
+    "quality": "Complex changes · Astra engineering and Neon review, higher usage",
+}
+DEFAULT_RESERVE = 20
 
 
 def repair_limit(value):
@@ -203,9 +209,76 @@ def validate_team(config):
             and isinstance(rules.get("repositories", {}), dict)
             and all(isinstance(v, list) and set(v) <= set(PROVIDERS)
                     for v in rules.get("repositories", {}).values()), "Invalid routing constraints.")
+    require(type(rules.get("agy_review_reserve", 0)) is int, "AGY review reserve must be an integer.")
+    reserve_percent(rules.get("agy_review_reserve", 0))
 
 
-def route(config, ids, lead=None):
+def reserve_percent(value):
+    if isinstance(value, str) and value.isdecimal() and len(value) <= 3:
+        value = int(value)
+    require(type(value) is int and 0 <= value <= 100, "AGY review reserve must be an integer from 0 to 100.")
+    return value
+
+
+def build_preset(name, baseline, config, rules, reserve=None):
+    """Freeze only routing preferences. Keep local role contracts, skills and access restrictions."""
+    require(name in PRESETS, "Choose balanced, economy or quality.")
+    economy, quality = name == "economy", name == "quality"
+    engineer = "astra" if quality else "sol"
+    lead = "sol" if economy else "astra"
+    effort = "medium" if economy else "high"
+    routine = "high" if quality else "medium"
+    choices = {
+        "lead": (lead, "high"), "backend": (engineer, effort),
+        "frontend": ("hydrogen" if economy else "neon", None),
+        "platform": (engineer, effort), "tests": ("sol", routine),
+        "docs": ("hydrogen", None), "qa": ("sol", routine),
+        "review": ("neon" if quality else "carbon", None),
+        "review-codex": (engineer, "high"), "security": (lead, "xhigh" if quality else "high"),
+        "release": ("sol", "medium"),
+    }
+    roles = dict(baseline)
+    for key, (family, level) in choices.items():
+        require(key in baseline, f"Session lacks preset role {key}.")
+        require(family in config["models"], f"Preset {name} needs the {family} family in team.json.")
+        provider, fallback = ("codex", "agy") if level else ("agy", "codex")
+        if key in ("lead", "security"):
+            fallback = "ask"
+        if key in REVIEW_WRITER and rules.get("cross_provider"):
+            fallback = "wait"
+        fields = dict(kind=provider, model=family, fallback=fallback)
+        if level:
+            fields["effort"] = level
+        roles[key] = dict(routing_fields(baseline[key], fields), choices=config["models"][family], selected="")
+    validate_team(dict(config, roles=roles, routing=rules))
+    threshold = rules.get("agy_review_reserve", DEFAULT_RESERVE) if reserve is None else reserve
+    return dict(name=name, roles=roles, reserve=reserve_percent(threshold))
+
+
+def session_plan(s, data):
+    """A preset has its own overrides. Clearing it restores the previous session settings."""
+    layer = data.get("preset", data)
+    base = layer.get("roles", s.get("baseline", s["roles"]))
+    roles = dict(base, **layer.get("session_roles", {}))
+    reserve = layer.get("reserve", s.get("routing", {}).get("agy_review_reserve", 0))
+    return roles, layer.get("default_provider", "mixed"), layer.get("name", "default"), reserve_percent(reserve)
+
+
+def preset_summary(s, data):
+    _, mode, name, reserve = session_plan(s, data)
+    current = f"{s.get('preset', 'default')} · {s.get('mode', 'mixed')} · AGY reserve {s.get('reserve', 0)}%"
+    future = f"{name} · {mode} · AGY reserve {reserve}%"
+    return f"Run · {current}" + (f"\nNext request · {future}" if current != future else "")
+
+
+def selected_model(key, role, choices, ids, *, overrides=True):
+    override = os.getenv("HERDTEAM_MODEL_" + key.upper().replace("-", "_")) if overrides else None
+    model = override or next((m for m in choices if m in ids), "")
+    require(model_ok(role["kind"], model), f"Invalid model slug for {key} ({role['kind']})")
+    return "" if model == "default" else model
+
+
+def route(config, ids, lead=None, *, overrides=True):
     roles = config["roles"]
     if lead:
         roles["lead"] = provider_role(roles["lead"], lead)
@@ -213,10 +286,7 @@ def route(config, ids, lead=None):
         require(r["kind"] in PROVIDERS, f"Invalid CLI in {key}")
         if r["kind"] == "agy":
             r.pop("effort", None)
-        override = os.getenv("HERDTEAM_MODEL_" + key.upper().replace("-", "_"))
-        model = override or next((m for m in config["models"][r["model"]] if m in ids), "")
-        require(model_ok(r["kind"], model), f"Invalid model slug for {key} ({r['kind']})")
-        r["selected"] = "" if model == "default" else model
+        r["selected"] = selected_model(key, r, config["models"][r["model"]], ids, overrides=overrides)
     return roles
 
 
@@ -871,7 +941,11 @@ def usage_snapshot(provider, refresh=False):
 
 def usage_limit(spec, refresh=False):
     provider = spec["kind"]
-    snapshot = usage_snapshot(provider, refresh)
+    return snapshot_limit(spec, usage_snapshot(provider, refresh))
+
+
+def snapshot_limit(spec, snapshot):
+    provider = spec["kind"]
     pool = usage_group(spec, snapshot["groups"])
     groups = snapshot["groups"]
     standard = groups.get("codex", {})
@@ -886,6 +960,20 @@ def usage_limit(spec, refresh=False):
         return None
     return dict(pool=f"{provider}/{pool}", kind="quota", source="usage", model="",
                 reset=hold["reset"], next_check=hold["next_check"])
+
+
+def low_review_pool(spec, snapshot, threshold):
+    """Only fresh percentages in the selected group can justify a proactive switch."""
+    if not threshold or snapshot["status"] != "ok":
+        return None
+    pool = usage_group(spec, snapshot["groups"])
+    windows = snapshot["groups"].get(pool, {}).get("windows", {})
+    low = [(w["remaining"], name) for name, w in windows.items()
+           if w["units"] == "percent" and w["remaining"] is not None and 0 < round(w["remaining"], 10) < threshold
+           and (not w["reset"] or w["reset"] > time.time())]
+    if low:
+        amount, window = min(low)
+        return dict(pool=pool, window=window, remaining=amount, threshold=threshold)
 
 
 def quota_signal(record, spec, now):
@@ -1034,13 +1122,17 @@ def provider_status(team, as_json=False, refresh=False, provider=None):
                     model=job_spec(team, v).get("selected") or "default") for k, v in s["jobs"].items()}
     limits = {pool: dict(v, active=active_limit(v, time.time()), remaining=v.get("remaining"), units=v.get("units"))
               for pool, v in quotas().items()}
+    _, next_mode, next_preset, next_reserve = session_plan(s, controls_data)
     result = dict(run=s["id"], mode=s.get("mode", "mixed"), roles=rows, jobs=jobs, limits=limits, usage=snapshots,
+                  preset=s.get("preset", "default"), agy_review_reserve=s.get("reserve", 0),
+                  next_request=dict(preset=next_preset, mode=next_mode, agy_review_reserve=next_reserve),
                   waiting=s.get("waiting", {}), queued=len(pending(controls_data)), history=s.get("routing_history", []),
                   decisions=[e for e in controls_data.get("provider_events", []) if e["run"] == s["id"]])
     if as_json:
         print(json.dumps(result, ensure_ascii=False))
         return
     print(f"Providers · {result['mode']} · {result['queued']} queued")
+    print(preset_summary(s, controls_data))
     show_usage(snapshots)
     for pool, v in limits.items():
         print(f"{pool} · {v['kind'] if v['active'] else 'expired'} · {v['source']} {when(v['observed'])}"
@@ -1053,6 +1145,10 @@ def provider_status(team, as_json=False, refresh=False, provider=None):
     for key, job in jobs.items():
         if job["provider"] != rows[s["jobs"][key]["role"]]["provider"]:
             print(f"{key} · actual {job['provider']} · attempt {job['attempt']}")
+    for decision in result["history"]:
+        if decision["action"] == "AGY review reserve":
+            print(f"{decision['job']} · moved to Codex · {decision['pool']} {decision['window']} "
+                  f"{decision['remaining']:.4g}% below {decision['threshold']}% review reserve")
     for key, why in result["waiting"].items():
         print(f"{key} · {why}")
     if result["waiting"]:
@@ -1864,12 +1960,17 @@ class Team:
             spec = preferred
             reason = "operator selection"
         limit = quota_for(spec)
+        reserve = None
         # Spending the final credits may still produce a valid turn. Never
         # transfer a running job solely on the basis of an account snapshot.
         if not limit and (reason or not job or job["phase"] != "sent" or job.get("cooldown")
                           or job.get("check_pool")):
-            limit = usage_limit(spec)
-        if limit and not reason and limit["kind"] == "quota" and mode == "mixed":
+            snapshot = usage_snapshot(spec["kind"])
+            limit = snapshot_limit(spec, snapshot)
+            if (not limit and not job and not reason and mode == "mixed" and spec["kind"] == "agy"
+                    and policy == "codex" and role not in (*REVIEW_WRITER, "security")):
+                reserve = low_review_pool(spec, snapshot, s.get("reserve", 0))
+        if not reason and mode == "mixed" and (reserve or limit and limit["kind"] == "quota"):
             if policy in PROVIDERS or policy.startswith("model:"):
                 tried = s.get("fallbacks", {}).get(key, [])
                 budget = s.get("routing", {}).get("max_fallbacks", 10)
@@ -1880,8 +1981,18 @@ class Team:
                         and (policy in PROVIDERS or limit["model"])
                         and (alt["kind"], alt.get("selected")) != (actual["kind"], actual.get("selected"))
                         and not usage_limit(alt)):
-                    self.authorize(role, alt, context)
-                    reason, spec, limit = "approved fallback", alt, None
+                    # A reserve is advisory. Never strand a usable AGY job on an unavailable
+                    # or disallowed alternative. Real exhaustion still follows the hard gate.
+                    try:
+                        self.authorize(role, alt, context)
+                        if reserve and (alt["kind"] not in self.checked or not shutil.which(alt["kind"])):
+                            check_runtime(self.runtime, s.get("auto"), (alt["kind"],))
+                            self.checked.add(alt["kind"])
+                    except (Stop, OSError, subprocess.SubprocessError):
+                        if not reserve:
+                            raise
+                    else:
+                        reason, spec, limit = "AGY review reserve" if reserve else "approved fallback", alt, None
         if limit:
             if limit["source"] != "usage":
                 recheck_limit(limit)
@@ -1911,8 +2022,9 @@ class Team:
             if reason:
                 check_controls(self)
                 record_routing(s, reason, job=key, previous=actual["kind"], provider=spec["kind"],
-                               model=spec.get("selected"), attempt=len(s.get("retired", {}).get(key, [])) + 1)
-                if reason == "approved fallback":
+                               model=spec.get("selected"), attempt=len(s.get("retired", {}).get(key, [])) + 1,
+                               **(reserve or {}))
+                if reason in ("approved fallback", "AGY review reserve"):
                     s.setdefault("fallbacks", {}).setdefault(key, []).append(
                         dict(kind=spec["kind"], model=spec.get("selected")))
                 if job:
@@ -1920,7 +2032,9 @@ class Team:
                     if role == "lead":
                         s.pop("lead_pane", None)
                         s.pop("lead_tab", None)
-                self.note(f"{key} · {reason} · {actual['kind']} → {spec['kind']} · {spec.get('selected') or 'default'}")
+                detail = (f" · {reserve['pool']} {reserve['window']} {reserve['remaining']:.4g}%"
+                          f" < {reserve['threshold']}%" if reserve else "")
+                self.note(f"{key} · {reason}{detail} · {actual['kind']} → {spec['kind']} · {spec.get('selected') or 'default'}")
             if REVIEW_WRITER.get(role) == spec["kind"]:
                 s["same_provider"] = True
                 record_routing(s, "same-provider review", job=key, provider=spec["kind"],
@@ -2520,7 +2634,16 @@ def launch(args):
     require(not args.lead or mode in ("mixed", args.lead), "--lead conflicts with --provider.")
     config = read(CONFIG)
     validate_team(config)
-    providers = available_providers(routed(config["roles"], mode))
+    preset = getattr(args, "preset", None)
+    reserve = getattr(args, "agy_reserve", None)
+    rules = config.get("routing", {})
+    data = dict(version=1, tasks=[], requests=[])
+    if preset:
+        data["preset"] = build_preset(preset, config["roles"], config, rules, reserve)
+    elif reserve is not None:
+        data["reserve"] = reserve_percent(reserve)
+    preferences = data.get("preset", {}).get("roles", config["roles"])
+    providers = available_providers(routed(preferences, mode))
     if mode in PROVIDERS and not quota_for({"kind": mode}):
         require(shutil.which(mode), f"Missing {mode}")
     check_runtime(runtime, auto, providers)
@@ -2562,8 +2685,13 @@ def launch(args):
     if args.issue is not None:
         task["issue"] = issue_text(repo / issue_repo if multi else repo, args.issue, projects[issue_repo])
     base = bases if multi else bases[repo.name]
-    baseline = route(config, model_catalog(providers), args.lead)
-    roles = routed(baseline, mode)
+    catalog = model_catalog(providers)
+    if preset:
+        baseline = route(config, catalog, overrides=False)
+        preferences = route(dict(config, roles=routed(preferences, "mixed")), catalog, args.lead)
+    else:
+        baseline = preferences = route(config, catalog, args.lead)
+    roles = routed(preferences, mode)
     provider_summary(roles)
     run_id = secrets.token_hex(4)
     folder = STATE / run_id
@@ -2571,11 +2699,15 @@ def launch(args):
     folder.mkdir(parents=True)
     state = dict(id=run_id, session_id=run_id, repo=str(repo), runtime=runtime, workspace=workspace, preparing=True,
                  base=base, request=task, issue=args.issue, branch=branch, roles=roles, jobs={}, manual=args.approve,
-                 baseline=baseline, mode=mode, routing=config.get("routing", {}), checked=list(providers),
+                 baseline=baseline, mode=mode, routing=rules, checked=list(providers),
                  auto=auto, demo=demo, approved=[], minutes=args.minutes, parallel=args.parallel,
                  repairs=args.repairs, security=args.security)
     if multi:
         state["repositories"] = {name: project[0] for name, project in projects.items()}
+    if preset or reserve is not None:
+        save(folder / "control.json", data)
+    _, _, state["preset"], state["reserve"] = session_plan(state, data)
+    print(preset_summary(state, data))
     save(folder / "run.json", state)
     team = Team(folder)
     try:
@@ -2925,6 +3057,8 @@ class Session:
             prompt = s["request"].get("prompt") or (f"Issue #{s['issue']}" if s.get("issue") else "Lead discussion")
             label = f"v{s['revision']} · " if s.get("revision") else ""
             print(f"{i+1:>3}  {s['id']}  {run_status(team):11}  {label}{display_text(prompt)}")
+            if s.get("preset", "default") != "default":
+                print(f"     Preset · {s['preset']} · AGY reserve {s['reserve']}%")
             if s.get("same_provider"):
                 print("     Same-provider review · separate agents")
             if s.get("candidate"):
@@ -2978,10 +3112,12 @@ class Session:
         root = STATE / rid
         data = read_controls(self.latest)
         baseline = s.get("baseline", s["roles"])
-        mode = provider or data.get("default_provider", "mixed")
-        roles = routed(dict(baseline, **data.get("session_roles", {})), mode)
+        preferences, mode, preset, reserve = session_plan(s, data)
+        mode = provider or mode
+        roles = routed(preferences, mode)
         if metadata.get("steering_id") and not provider:
-            mode, roles = s.get("mode", "mixed"), s["roles"]
+            mode, roles = s.get("mode", "mixed"), routed(s["roles"], "mixed")
+            preset, reserve = s.get("preset", "default"), s.get("reserve", 0)
         resolve_settings(roles)
         checked = available_providers(roles)
         check_runtime(runtime, s.get("auto", False), checked)
@@ -2989,7 +3125,7 @@ class Session:
         config = {key: s[key] for key in ("repo", "repositories", "routing", "manual", "auto", "demo",
                                           "minutes", "parallel", "security") if key in s}
         state = dict(config, id=rid, session_id=self.id, parent_run=s["id"], request=request,
-                     baseline=baseline, roles=roles, mode=mode, checked=list(checked),
+                     baseline=baseline, roles=roles, mode=mode, checked=list(checked), preset=preset, reserve=reserve,
                      issue=issue, runtime=runtime, workspace=workspace, preparing=True, base=base,
                      jobs={}, approved=[], branch="feat/herdr-" + rid,
                      repairs=repairs)
@@ -3049,9 +3185,11 @@ def session_rows(query="", state=None, here=False, include_cleaned=False, active
             if here and not Path.cwd().is_relative_to(team.repo):
                 continue
             updated = max(team.state.stat().st_mtime, session.path.stat().st_mtime if session.path.exists() else 0)
+            data = read_controls(team)
+            _, _, preset, reserve = session_plan(team.s, data)
             row = dict(id=session.id, name=session.name, project=str(team.repo), runs=len(session.ids),
                        latest=team.s["id"], repositories=len(team.sources), status=status_name,
-                       queued=len(pending(read_controls(team))),
+                       queued=len(pending(data)), preset=preset, agy_review_reserve=reserve,
                        updated=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(updated)))
         except (Stop, OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
             if here or active:
@@ -3093,7 +3231,7 @@ def status(team):
         return
     print(f"{s['id']}  {s['repo']}  {s['branch']}\n{team.root}")
     print(f"Herdr runtime: {team.runtime.upper()} · {s['workspace']}")
-    print("Providers", s.get("mode", "mixed"))
+    print(preset_summary(s, read_controls(team)))
     if s.get("same_provider"):
         print("Same-provider review · separate agents")
     for key, why in s.get("waiting", {}).items():
@@ -3409,15 +3547,15 @@ def available_providers(roles):
 
 
 def resolve_settings(roles):
-    changed = [role for role in roles.values() if "choices" in role]
+    changed = {key: role for key, role in roles.items() if "choices" in role}
     if not changed:
         return
-    ids = model_catalog(available_providers({i: r for i, r in enumerate(changed)}))
-    for spec in changed:
-        spec["selected"] = next((m for m in spec["choices"] if m in ids), "")
+    ids = model_catalog(available_providers(changed))
+    for key, spec in changed.items():
+        spec["selected"] = selected_model(key, spec, spec["choices"], ids)
 
 
-def change_routes(team, mode, roles):
+def change_routes(team, mode, roles, *, preset=None, reserve=None):
     s = team.s
     if s["jobs"]:
         require(inside() == (team.runtime, s["workspace"]), "Resume in the original Herdr session.")
@@ -3436,6 +3574,8 @@ def change_routes(team, mode, roles):
         if "reply" not in job:
             job["reroute"] = any(old.get(k) != roles[role].get(k) for k in ("kind", "selected", "effort"))
     record_routing(s, "operator selection", mode=mode, previous=s.get("mode", "mixed"))
+    if preset is not None:
+        s.update(preset=preset, reserve=reserve)
     s.update(mode=mode, roles=roles)
     team.roles = roles
     team.checkpoint()
@@ -3486,8 +3626,8 @@ def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None, 
                     require(s.get("queue_task"), "Resume the unfinished run first.")
                 if provider and team.s["id"] == previous:
                     require(repairs is None or repairs >= s["repairs"], "Cannot reduce the saved repair limit.")
-                    base = dict(s.get("baseline", team.roles), **data.get("session_roles", {}))
-                    change_routes(team, provider, routed(base, provider))
+                    base, _, preset, reserve = session_plan(s, data)
+                    change_routes(team, provider, routed(base, provider), preset=preset, reserve=reserve)
                     data.get("transfers", {}).pop(previous, None)
                     data.get("policies", {}).pop(previous, None)
                 provider = None
@@ -3616,6 +3756,9 @@ HELP_TOPICS = {
     "capacity": ("Team settings, providers and recovery", [
         ("/team", "Edit providers and models by role.",
          "Choose installation, session or run settings. Saving defaults leaves active jobs alone."),
+        ("/preset [NAME] [PERCENT]", "Choose a team for future requests.",
+         "Try /preset balanced 20, /preset economy or /preset quality. Use /preset default to restore saved settings. "
+         "Use /preset reserve 0 to disable proactive routing."),
         ("/providers", "Inspect routes, cooldowns and waiting jobs.",
          "Use /providers --json for machine-readable status and route history."),
         ("/usage", "Show reported limits and reset times.",
@@ -3870,6 +4013,7 @@ def session_console(identifier, ui):
     runs, repos = len(session.ids), len(team.sources)
     print(textwrap.fill(f"{runs} run{'s' if runs != 1 else ''}  ·  {repos} repo{'s' if repos != 1 else ''}"
                         f"  ·  {len(pending(read_controls(team)))} queued", width))
+    print(preset_summary(team.s, read_controls(team)))
     show_help(team, ui=ui, intro=True)
     while True:
         session = Session(session.id)
@@ -3890,6 +4034,12 @@ def session_console(identifier, ui):
                 show_help(team, arg, ui=ui)
                 continue
             if inspect_run(team, cmd, arg, ui):
+                continue
+            if cmd == "/preset":
+                options = arg.split()
+                require(len(options) <= 2 and options != ["reserve"], "Use /preset [NAME] [PERCENT].")
+                name = options[0] if options and options[0] != "reserve" else None
+                preset_command(team, name, options[1] if len(options) == 2 else None, interactive=True)
                 continue
             if cmd == "/team":
                 require(not arg, "Use /team to open settings.")
@@ -4006,13 +4156,78 @@ def edit_role(config, name, old):
     policies += [(p, "Allow transfer to " + p) for p in PROVIDERS if p != provider]
     policies += [("model:" + m, "Alternate model · " + m) for m in dict.fromkeys(
         m for _, ids in config["models"].items() for m in ids if m != "default" and model_ok(provider, m))]
-    role["fallback"] = settings_menu(f"{name} / On confirmed quota", policies, "Current · " + old.get("fallback", "wait"))
+    role["fallback"] = settings_menu(f"{name} / Quota fallback", policies, "Current · " + old.get("fallback", "wait"))
     return routing_fields(old, role)
 
 
 def describe_role(role):
     return (f"{role['kind']} · {role['model']} · effort {role.get('effort', 'default')}"
             f" · fallback {role.get('fallback', 'wait')}")
+
+
+def preset_picker(current):
+    options = [("default", "Default · use saved team settings")]
+    options += [(key, f"{key.title():10} {description}") for key, description in PRESETS.items()]
+    return settings_menu("Session preset", options,
+                         f"Current · {current}   |   Presets allow provider fallback except lead and security")
+
+
+def prompt_reserve(default):
+    answer = input(f"AGY review reserve in % (0 disables) [{default}] > ").strip()
+    return reserve_percent(answer or default)
+
+
+def preset_command(team, name=None, reserve=None, *, interactive=False, dry_run=False):
+    """Preview the next request without changing the current run or querying providers."""
+    s = team.s
+    data = read_controls(team)
+    _, _, current, threshold = session_plan(s, data)
+    print(preset_summary(s, data))
+    if interactive and not name and reserve is None:
+        name = preset_picker(current)
+    changing = name is not None or reserve is not None
+    updated = dict(data)
+    if name == "default":
+        updated.pop("preset", None)
+    elif name:
+        config = read(CONFIG)
+        validate_team(config)
+        rules = s.get("routing", {})
+        previous = data.get("preset", data).get("reserve")
+        updated["preset"] = build_preset(name, s.get("baseline", team.roles), config, rules, previous)
+    elif "preset" in data:
+        updated["preset"] = dict(data["preset"])
+    if interactive and reserve is None and name != "default":
+        reserve = prompt_reserve(threshold if name == current else session_plan(s, updated)[3])
+    if reserve is not None:
+        updated.get("preset", updated)["reserve"] = reserve_percent(reserve)
+    roles, mode, label, threshold = session_plan(s, updated)
+    print(f"\nNext request · {label} · {mode} · AGY reserve {threshold}%")
+    if mode == "mixed" and threshold:
+        print("Below this reserve, new eligible AGY tasks can move to Codex before exhaustion.")
+    for key, role in routed(roles, mode).items():
+        print(f"  {key:14} {describe_role(role)}")
+        override = os.getenv("HERDTEAM_MODEL_" + key.upper().replace("-", "_"))
+        if override:
+            if changing and role.get("choices"):
+                require(model_ok(role["kind"], override), f"Incompatible environment override for {key}.")
+            print(f"    Environment override · {display_text(override)}")
+    if not changing or dry_run:
+        return
+    require(not s.get("cleaned") and not s.get("cleanup_started"), "Session has been cleaned.")
+    if name and data.get("preset", {}).get("session_roles"):
+        print("Selecting a preset replaces edits to the previous preset.")
+    print("Applies to future requests and queued tasks. The current run keeps its settings.")
+    if interactive and input("Type save to confirm provider access and routing > ").strip() != "save":
+        print("Settings unchanged.")
+        return
+    rid = s["id"]
+    with locked_session(rid), controls(rid, rid) as (session, latest):
+        require(latest == data and s == session.latest.s, "Session changed. Reopen presets.")
+        latest.update(updated)
+        if "preset" not in updated:
+            latest.pop("preset", None)
+    print(f"Saved session preset · {label} · AGY reserve {threshold}%")
 
 
 def team_editor(team=None):
@@ -4028,10 +4243,14 @@ def edit_team(team):
     data = {}
     if team:
         data = read_controls(team)
+        scopes.insert(0, ("preset", "Preset · choose a team and AGY review reserve"))
         scopes.insert(0, ("session", "Session · future requests"))
         if not team.s.get("candidate") and not running(team.root):
             scopes.insert(0, ("run", "Run · unfinished work and repairs"))
     scope = settings_menu("Team settings / Save to", scopes, str(CONFIG))
+    if scope == "preset":
+        preset_command(team, interactive=True)
+        return
     before = read(CONFIG)
     validate_team(before)
     config = dict(before, models=dict(before["models"]), roles=dict(before["roles"]))
@@ -4040,9 +4259,10 @@ def edit_team(team):
         baseline = HERE / ".defaults.json"
         inherited = read(baseline)["roles"] if baseline.exists() else {}
     else:
-        baseline = team.s.get("baseline", team.roles)
-        inherited = baseline if scope == "session" else dict(baseline, **data.get("session_roles", {}))
-        installed = dict(baseline, **data.get("session_roles", {})) if scope == "session" else team.roles
+        base = data.get("preset", {}).get("roles", team.s.get("baseline", team.roles))
+        preferences = session_plan(team.s, data)[0]
+        inherited = base if scope == "session" else preferences
+        installed = preferences if scope == "session" else team.roles
         config["roles"] = {k: dict(v) for k, v in installed.items()}
         for v in installed.values():
             if v.get("choices"):
@@ -4059,7 +4279,7 @@ def edit_team(team):
     mode = None
     if key == "@":
         mode = settings_menu("Provider for all roles", [(p, p) for p in MODES])
-        config["roles"] = routed(dict(baseline, **data.get("session_roles", {})), mode)
+        config["roles"] = routed(preferences, mode)
     else:
         reset = key == "*" or settings_menu(key, [(False, "Edit routing"), (True, "Reset routing")])
         for k in installed if key == "*" else [key]:
@@ -4095,6 +4315,7 @@ def edit_team(team):
     with locked_session(rid), controls(rid, rid) as (session, latest):
         require(data == latest and team.s == session.latest.s, "Session changed. Reopen settings.")
         if scope == "session":
+            latest = latest.get("preset", latest)
             if mode:
                 latest["default_provider"] = mode
             else:
@@ -4137,6 +4358,7 @@ HOME_KEYS = {
     ],
     "Work": [
         ("S", "Team settings · choose providers and models."),
+        ("P", "Select the highlighted session's preset and review reserve."),
         ("N", "Start a new task in the current directory."),
         ("R", "Resume the selected session."),
         ("C", "Continue a verified session with a new task."),
@@ -4187,7 +4409,13 @@ def home_frame(rows, selected, query, state, local, columns, height):
     if width >= 71 and height >= 14:
         footer += ["N New        R Resume      C Continue  T Tasks     A Rename"]
     if height >= 10:
-        footer.append("S Team settings")
+        settings = "S Team settings"
+        if rows:
+            row = rows[selected]
+            settings = "S Team settings   P Preset" if width >= 26 else "S Team  P Preset"
+            if width >= 60 and row.get("preset"):
+                settings += f" · {row['preset']} · AGY reserve {row['agy_review_reserve']}%"
+        footer.append(settings)
     else:
         footer[0] = "? Keys  S Team  Q Quit"
     if rows:
@@ -4257,12 +4485,21 @@ def home():
             elif key == "n":
                 task = input(f"New task in {Path.cwd()} > ").strip()
                 if task:
-                    provider = settings_menu("New run / Provider", [(p, p) for p in MODES])
-                    main(["run", "--provider", provider, "--", task])
+                    name = preset_picker("default")
+                    flags = []
+                    if name != "default":
+                        rules = read(CONFIG).get("routing", {})
+                        reserve = prompt_reserve(rules.get("agy_review_reserve", DEFAULT_RESERVE))
+                        flags = ["--preset", name, "--agy-reserve", str(reserve)]
+                    provider = settings_menu("New run / Provider", [(p, p) for p in MODES],
+                                             "Mixed uses the session team. Single provider overrides this run.")
+                    main(["run", "--provider", provider, *flags, "--", task])
             elif rows:
                 sid = rows[selected]["id"]
                 if key in ("\r", "\n"):
                     session_console(sid, True)
+                elif key == "p":
+                    preset_command(Session(sid).latest, interactive=True)
                 elif key == "a":
                     rename_session(sid, input("Session name > "))
                 elif key == "x":
@@ -4352,6 +4589,8 @@ def main(argv=None):
     run.add_argument("--minutes", type=int, default=45, help="Report wait per job before pausing")
     for action in (run, demo):
         action.add_argument("--name", help="Session display name")
+        action.add_argument("--preset", choices=PRESETS, help="Save a team preset for this session")
+        action.add_argument("--agy-reserve", type=int, metavar="PERCENT", help="Reserve AGY for review below 0–100%% (0 disables)")
         action.add_argument("--repairs", type=repair_limit, default=DEFAULT_REPAIRS, metavar="N",
                             help=f"Total repair rounds after initial work (default {DEFAULT_REPAIRS}, 0 disables)")
     resume = cmds.add_parser("resume", allow_abbrev=False)
@@ -4395,8 +4634,15 @@ def main(argv=None):
         action.add_argument("--provider", choices=MODES, help="Use mixed routing or one provider for this run")
     settings = cmds.add_parser("team", help="Edit role settings without launching agents")
     settings.add_argument("id", nargs="?")
-    for syntax, description, _ in HELP_TOPICS["capacity"][1][1:]:
+    preset = cmds.add_parser("preset", help="List presets or inspect and change a session's future requests")
+    preset.add_argument("id", nargs="?")
+    preset.add_argument("name", nargs="?", choices=[*PRESETS, "default"])
+    preset.add_argument("--agy-reserve", type=int, metavar="PERCENT", help="AGY review reserve from 0 to 100")
+    preset.add_argument("--dry-run", action="store_true", help="Preview without saving")
+    for syntax, description, _ in HELP_TOPICS["capacity"][1]:
         name = help_key(syntax)[1:]
+        if name in ("team", "preset"):
+            continue
         action = cmds.add_parser(name, help=description)
         if name in ("usage", "providers"):
             action.add_argument("id", nargs="?")
@@ -4409,6 +4655,15 @@ def main(argv=None):
             if name in ("fallback", "reassign"):
                 action.add_argument("--dry-run", action="store_true", help="Preview without saving")
     args = cli.parse_args(argv)
+    if args.cmd == "preset":
+        if not args.id:
+            require(args.agy_reserve is None and not args.dry_run, "Choose a session ID.")
+            for name, detail in PRESETS.items():
+                print(f"{name:10} {detail}")
+            print("Use herdteam preset SESSION_ID NAME [--agy-reserve PERCENT] [--dry-run]")
+            return
+        preset_command(Session(args.id).latest, args.name, args.agy_reserve, dry_run=args.dry_run)
+        return
     if args.cmd == "team":
         team_editor(Session(args.id).latest if args.id else None)
         return

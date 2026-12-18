@@ -48,7 +48,7 @@ class SupervisorHelpTests(WorkflowFixture):
 
     def test_command_reference_and_search(self):
         full = self.render("all", 110)
-        self.assertEqual(len([line for line in full.splitlines() if line.strip().startswith("/")]), 35)
+        self.assertEqual(len([line for line in full.splitlines() if line.strip().startswith("/")]), 36)
         for _, commands in ht.HELP_TOPICS.values():
             for syntax, description, detail in commands:
                 self.assertIn(syntax, full)
