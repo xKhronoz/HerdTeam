@@ -7,6 +7,7 @@ from collections import deque
 import contextlib
 from datetime import datetime, timezone
 import fcntl
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import termios
 import textwrap
 import time
@@ -33,6 +35,7 @@ WRITERS = ("backend", "frontend", "platform", "tests", "docs")
 COMMIT_SKILL = HERE / "skills/incremental-commits/SKILL.md"
 DEFAULT_REPAIRS = 3
 PROVIDERS = ("codex", "agy")
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 MODES = ("mixed", *PROVIDERS)
 ROUTING_FIELDS = ("kind", "model", "effort", "fallback")
 REVIEW_WRITER = {"review": "codex", "review-codex": "agy"}
@@ -199,8 +202,7 @@ def validate_roles(roles, models):
         family = models.get(spec["model"])
         require(strings(family) and all(model_ok(spec["kind"], m) for m in family),
                 f"Choose a compatible model family for {key}.")
-        require("effort" not in spec or (spec["kind"] == "codex" and spec["effort"] in
-                ("minimal", "low", "medium", "high", "xhigh")), f"Invalid effort for {key}")
+        require("effort" not in spec or (spec["kind"] == "codex" and spec["effort"] in EFFORTS), f"Invalid effort for {key}")
         require(isinstance(spec.get("fallback", "wait"), str), "Invalid fallback setting")
         validate_policy(spec, spec.get("fallback", "wait"))
 
@@ -366,11 +368,50 @@ def provider_summary(roles):
         print("Same-provider review · separate agents")
 
 
-def cli_options(cli):
+def cli_help(cli):
     # agy prints help to stderr, while Codex uses stdout.
     help_result = subprocess.run([cli, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, timeout=15)
-    return set(re.findall(r"--[a-z][a-z0-9-]*", help_result.stdout)) if help_result.returncode == 0 else set()
+    return help_result.stdout if help_result.returncode == 0 else ""
+
+
+def cli_options(cli):
+    return set(re.findall(r"--[a-z][a-z0-9-]*", cli_help(cli)))
+
+
+@cache
+def codex_file_profiles():
+    # Older --profile switches only select tables in the user's config.toml.
+    help_text = cli_help("codex")
+    return "--profile" in help_text and ("CONFIG_PROFILE_V2" in help_text or "<name>.config.toml" in help_text)
+
+
+def effort_flags(effort):
+    require(effort in EFFORTS, "Invalid Codex reasoning effort")
+    if not codex_file_profiles():
+        return ["-c", f'model_reasoning_effort="{effort}"']
+
+    home = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").expanduser()
+    require(home.is_absolute(), "Use an absolute CODEX_HOME for Codex profiles.")
+    name = f"herdteam-effort-{effort}"
+    path = home / f"{name}.config.toml"
+    content = f'model_reasoning_effort = "{effort}"\n'.encode()
+    try:
+        if not path.exists() and not path.is_symlink():
+            home.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Publish a complete, private file atomically. Concurrent supervisors
+            # may create the same profile, but must never overwrite another file.
+            with tempfile.NamedTemporaryFile(dir=home) as tmp:
+                tmp.write(content)
+                tmp.flush()
+                with contextlib.suppress(FileExistsError):
+                    os.link(tmp.name, path)
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size == len(content)
+                and path.read_bytes() == content,
+                f"Conflicting Codex profile at {path}. Inspect it before resuming. No file was replaced.")
+    except OSError as error:
+        raise Stop(f"Cannot prepare Codex profile {path}. Check CODEX_HOME permissions. {error}") from error
+    return ["--profile", name]
 
 
 def check_auto_support(providers=PROVIDERS):
@@ -399,7 +440,7 @@ def flags(role, box, *, tree=None, auto=False):
         else:
             args += ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]
         if role.get("effort") and model:
-            args += ["-c", 'model_reasoning_effort="' + role["effort"] + '"']
+            args += effort_flags(role["effort"])
     else:
         args += ["--sandbox"]
         if auto:
@@ -648,6 +689,9 @@ skills by reading their local SKILL.md if accessible. Skip irrelevant or
 unavailable skills. Do not install anything globally. Keep credentials and raw logs out of reports.
 Ask the human here about genuine blockers. Write exactly one JSON object to result_path as
 your LAST file operation. If blocked use status BLOCKED, the required sha and a useful summary.
+If a provider safety policy prevents completion, include "blocker": "provider_policy" in that
+BLOCKED report if permitted. Describe the unfinished check without restricted content.
+Never circumvent safeguards or mark unfinished checks as passed.
 Write no other mailbox files. Finish with a short summary in this tab."""
 
 PLAN = """Discuss the request with the user in this tab when necessary. If no request was supplied,
@@ -719,7 +763,8 @@ def guidance(role, draft_kind="pull request", workspace=False):
                     "Omit issue closing lines and verification evidence. No edits.")
         return (f"No repository edits. Write the {draft_kind} title and description only to the JSON report. "
                 "The supervisor adds any issue closing line and verification evidence. Do not duplicate them.")
-    return ("No repository edits. Use FAIL with findings as a list of strings (path, line, consequence "
+    return ("No repository edits. Keep reviews defensive. Focus on correctness, prevention and remediation. "
+            "Omit unnecessary exploit details. Use FAIL with findings as a list of strings (path, line, consequence "
             "and correction) for actionable defects and BLOCKED for unverifiable claims. "
             "OK means a passing review with an empty findings array.")
 
@@ -1028,22 +1073,23 @@ def low_review_pool(spec, snapshot, threshold):
         return dict(pool=pool, window=window, remaining=amount, threshold=threshold)
 
 
-def quota_signal(record, spec, now):
-    """Accept only typed runtime fields. Never scan the terminal, agent prose or mailbox for limits."""
-    if not isinstance(record, dict):
-        return None
-    status = record.get("status")
-    entries = [record, status, record.get("error")]
+def runtime_entries(record):
+    entries = [record, record.get("status"), record.get("error")]
     details = record.get("records")
     if isinstance(details, dict):
         entries.extend(details.values())
     elif isinstance(details, list):
         entries.extend(details)
-    if blocked_reason(record) in {"permission", "sign-in", "workspace trust", "approval", "question"}:
+    return [item for item in entries if isinstance(item, dict)]
+
+
+def quota_signal(record, spec, now):
+    """Accept only typed runtime fields. Never scan the terminal, agent prose or mailbox for limits."""
+    if not isinstance(record, dict):
         return None
-    for item in entries:
-        if not isinstance(item, dict):
-            continue
+    if blocked_reason(record) in {"permission", "sign-in", "workspace trust", "approval", "question", "provider policy"}:
+        return None
+    for item in runtime_entries(record):
         code = str(item.get("code") or item.get("reason") or item.get("type") or "").lower()
         if code in ("quota_exhausted", "usage_limit_reached", "quota_exceeded", "usage_limit_exceeded"):
             kind = "quota"
@@ -1172,6 +1218,9 @@ def provider_status(team, as_json=False, refresh=False, provider=None):
                           fallback=controls_data.get("policies", {}).get(s["id"], {}).get(role, spec.get("fallback", "wait")))
     jobs = {k: dict(provider=job_spec(team, v)["kind"], attempt=v.get("attempt", 1), phase=v["phase"],
                     model=job_spec(team, v).get("selected") or "default") for k, v in s["jobs"].items()}
+    for key, job in s["jobs"].items():
+        if job.get("policy_blocked") and "reply" not in job:
+            jobs[key]["blocker"] = "provider_policy"
     limits = {pool: dict(v, active=active_limit(v, time.time()), remaining=v.get("remaining"), units=v.get("units"))
               for pool, v in quotas().items()}
     _, next_mode, next_preset, next_reserve = session_plan(s, controls_data)
@@ -1195,6 +1244,8 @@ def provider_status(team, as_json=False, refresh=False, provider=None):
         print(f"{name:15} {row['provider']}{original}  {row['model']}  · {row['fallback']}"
               f"  · pool {row['pool'] or 'unknown'}")
     for key, job in jobs.items():
+        if job.get("blocker"):
+            print(policy_notice(key, s["jobs"][key]))
         if job["provider"] != rows[s["jobs"][key]["role"]]["provider"]:
             print(f"{key} · actual {job['provider']} · attempt {job['attempt']}")
     for decision in result["history"]:
@@ -1204,7 +1255,7 @@ def provider_status(team, as_json=False, refresh=False, provider=None):
     for key, why in result["waiting"].items():
         print(f"{key} · {why}")
     if result["waiting"]:
-        print("Dependent work and queued tasks wait for verification. Use /retry or /reassign after inspection.")
+        print("Dependent work and queued tasks wait for verification. Inspect /agents before taking action.")
 
 
 def record_routing(s, action, **values):
@@ -1254,6 +1305,8 @@ def provider_control(team, action, args):
             role = job["role"] if job else s.get("pending_roles", {}).get(key)
             require(role and (not job or "reply" not in job), "Choose an unfinished job from /providers or /agents.")
             target = job_spec(team, job)["kind"] if job else team.roles[role]["kind"]
+            policy_retry = bool(job and job.get("policy_blocked"))
+            require(not policy_retry or action == "retry", "Resolve the provider policy restriction in the original tab.")
             if action == "reassign":
                 require(len(args) == 2 and args[1] in PROVIDERS, "Use /reassign JOB codex|agy.")
                 target = args[1]
@@ -1270,20 +1323,24 @@ def provider_control(team, action, args):
                     print("Same-provider review · separate agents")
                 return
             data.setdefault("transfers", {}).setdefault(rid, {})[key] = dict(
-                target=target, attempt=job.get("attempt", 1) if job else 0, revision=s.get("revision", 0))
+                target=target, attempt=job.get("attempt", 1) if job else 0, revision=s.get("revision", 0),
+                policy_retry=policy_retry)
             print(f"{key} · requested {target}. Check /providers. Resume if paused.")
         data.setdefault("provider_events", []).append(dict(run=rid, at=time.time(), action=action, args=args))
 
 
 def blocked_reason(record):
     """Use structured state, never terminal text, arguments or command output."""
-    status = record.get("status") or {}
-    if not isinstance(status, dict):
-        status = {"state": status}
-    details = record.get("records") or {}
-    blocked = False
-    for item in [status, record, *(details.values() if isinstance(details, dict) else details)]:
-        if not isinstance(item, dict) or item.get("state") != "blocked":
+    if not isinstance(record, dict):
+        return None
+    entries = runtime_entries(record)
+    for item in entries:
+        if any(item.get(field) in ("provider_policy", "content_policy_violation", "safety_blocked", "content_filter")
+               for field in ("code", "reason", "type", "blocked_reason", "kind")):
+            return "provider policy"
+    blocked = record.get("status") == "blocked"
+    for item in entries:
+        if item.get("state") != "blocked":
             continue
         blocked = True
         kind = " ".join(str(item.get(k, "")) for k in ("kind", "reason", "type", "blocked_reason")).lower()
@@ -1292,6 +1349,21 @@ def blocked_reason(record):
             if token in kind:
                 return label
     return "approval or question (reason unavailable)" if blocked else None
+
+
+def policy_report(report):
+    return report.get("status") == "BLOCKED" and report.get("blocker") == "provider_policy"
+
+
+def policy_notice(key, job):
+    return (f"{key} · provider policy. Inspect /agents {key} and {job['name']}. "
+            "Resolve the restriction before resuming. No automatic retry or fallback.")
+
+
+def missing_review(key, job, state):
+    return (f"{key} · {state} without a report. See /help agents. "
+            f"Check {job['name']} for a prompt or provider safety notice. "
+            f"Only after resolving the cause and closing the tab, use /retry {key}.")
 
 
 def repair_state(state):
@@ -1356,6 +1428,8 @@ class Dashboard:
         if reply:
             checked = job["role"] in {"qa", "review", "review-codex", "security"}
             return ("✓ Passed" if checked else "✓ Done"), "32"
+        if job.get("policy_blocked"):
+            return "! Policy", "1;33"
         if any(a.startswith(job["name"] + " ") and "blocked" in a.lower() for a in self.alerts):
             return "! Blocked", "1;33"
         if Path(job["result"]).is_file():
@@ -1538,7 +1612,7 @@ class Dashboard:
             info = [job.get("repo"), job.get("integrated", "")[:10],
                     count(len(notes), "finding") if isinstance(notes, list) and notes else None]
             detail = " · ".join(x for x in info if x)
-            priority = 0 if label in {"! Blocked", "× Failed"} else 1 if "reply" not in job else 2
+            priority = 0 if label in {"! Blocked", "! Policy", "× Failed"} else 1 if "reply" not in job else 2
             rows.append((priority, row + (cell(detail, remaining, pad=False) if remaining > 0 else "")))
         hidden = 0
         if live:
@@ -1742,6 +1816,9 @@ class Team:
         if past:
             stem = f"a{attempt}-{key}"
         start = previous.get("commit") or (self.s["base"] if reuse_lead else sha)
+        if self.runtime == "tui" and not (reuse_lead and self.s.get("lead_pane")):
+            # Resolve profiles before creating a tab or recording a pending startup.
+            arguments = flags(spec, self.root / "mail" / stem, tree=self.root / stem, auto=self.s.get("auto") is True)
         if self.repositories:
             self.s["preparing_job"] = dict(key=key, role=role, tree=str(self.root / stem), repo=target)
             self.checkpoint()
@@ -1817,7 +1894,6 @@ class Team:
             job["phase"] = "starting"
             self.checkpoint()
             try:
-                arguments = flags(spec, box, tree=tree, auto=self.s.get("auto") is True)
                 started = herdr("agent", "start", name, "--kind", spec["kind"], "--pane", job["pane"],
                                 "--timeout", "90000", "--", *arguments)
                 if isinstance(started, dict) and self.observe_limit(job, started.get("agent", started)):
@@ -1942,7 +2018,11 @@ class Team:
                 continue
             try:
                 path = Path(job["result"])
-                if path.exists() and read(path).get("status") == "BLOCKED":
+                report = read(path) if path.exists() else {}
+                if policy_report(report) or (job.get("policy_blocked") and not report):
+                    yield policy_notice(key, job)
+                    continue
+                if report.get("status") == "BLOCKED":
                     yield f"{job['name']} reported BLOCKED. See {path}"
                     continue
                 record = self.agent_record(job)
@@ -1953,11 +2033,32 @@ class Team:
                 elif job["role"] in REVIEW_ROLES and job["phase"] == "sent" and not path.exists():
                     state = self.live_states.get(job["name"])
                     if state in ("idle", "done"):
-                        yield f"{job['name']} · {state} without a report. If finished, close its tab and use /retry {key}."
+                        yield missing_review(key, job, state)
             except (Stop, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError):
-                yield f"{job['name']} · live status unavailable. Check the agent tab."
+                hint = " For a missing report, see /help agents." if job["role"] in REVIEW_ROLES else ""
+                yield f"{job['name']} · live status unavailable. Check the agent tab." + hint
+
+    def pending_report(self, job):
+        path = Path(job["result"])
+        if not path.exists():
+            return None
+        report = read(path)
+        require(isinstance(report, dict), f"Invalid handoff at {path}")
+        if policy_report(report):
+            require(report.get("sha") == job.get("commit", job["sha"]) and nonempty(report.get("summary")),
+                    f"Invalid policy handoff at {path}. Check the candidate SHA and summary.")
+            self.mark_policy_block(job)
+        return report
+
+    def mark_policy_block(self, job):
+        if not job.get("policy_blocked"):
+            job["policy_blocked"] = True
+            self.checkpoint()
 
     def observe_limit(self, job, record):
+        if blocked_reason(record) == "provider policy":
+            self.mark_policy_block(job)
+            return {"kind": "provider policy"}
         spec = job_spec(self, job)
         signal = quota_signal(record, spec, time.time())
         if signal and not job.get("cooldown"):
@@ -2037,6 +2138,10 @@ class Team:
         mode = s.get("mode", "mixed")
         reason = None
         spec = actual
+        # A request queued before the policy notice cannot release this hold.
+        policy_retry = transfer and transfer.get("policy_retry") and transfer["target"] == actual["kind"]
+        if job and job.get("policy_blocked") and not policy_retry:
+            return None, "needs operator · " + policy_notice(key, job)
         if transfer:
             spec = transfer_role(preferred, transfer["target"], self.roles)
             reason = "operator transfer"
@@ -2104,9 +2209,12 @@ class Team:
                 return None, f"needs operator · unconfirmed delivery to {job['name']}. Inspect its mailbox."
             if not self.released(job):
                 return None, f"needs operator · inspect and close {job['name']} before transfer"
-            path = Path(job["result"])
-            if path.exists() and read(path).get("status") != "BLOCKED":
+            # A handoff may arrive while checking the old tab, including a policy hold.
+            report = self.pending_report(job)
+            if report is not None and report.get("status") != "BLOCKED":
                 return actual, None
+            if job.get("policy_blocked") and not policy_retry:
+                return None, "needs operator · " + policy_notice(key, job)
         if not job or reason:
             if spec["kind"] not in self.checked or not shutil.which(spec["kind"]):
                 check_runtime(self.runtime, s.get("auto"), (spec["kind"],))
@@ -2159,7 +2267,8 @@ class Team:
                     require(job["sha"] == revision(sha, target) and job.get("repo") == target
                             and job["role"] == role, f"Changed input for {key}")
                     path = Path(job["result"])
-                    if "reply" in job or (path.exists() and read(path).get("status") != "BLOCKED"):
+                    report = self.pending_report(job) if "reply" not in job else None
+                    if "reply" in job or (report is not None and report.get("status") != "BLOCKED"):
                         review_hints.pop(key, None)
                         reply = self.collect_one(key, context.get("assignment"))
                         if reply is not None:
@@ -2192,8 +2301,7 @@ class Team:
                                 review_hints[key] = f"{key} · turn status unknown. Check {job['name']} before retrying."
                             if job["check_pool"] and not signal:
                                 idle_since.setdefault(key, time.monotonic())
-                                review_hints[key] = (f"{key} · {state} without a report. Inspect {job['name']}. "
-                                                     f"If finished, close the tab and use /retry {key}.")
+                                review_hints[key] = missing_review(key, job, state)
                             else:
                                 idle_since.pop(key, None)
                         if blocked_reason(record) and not signal:
@@ -2231,6 +2339,8 @@ class Team:
                     self.dispatch(key, role, sha, context, spec)
                     job = s["jobs"][key]
                     progress = True
+                if job.get("policy_blocked"):
+                    continue
                 if Path(job["result"]).exists() and read(Path(job["result"])).get("status") == "BLOCKED":
                     self.collect_one(key, context.get("assignment"))
                 if job["phase"] == "starting" and job.get("cooldown"):
@@ -2313,6 +2423,10 @@ class Team:
         require(nonempty(data.get("summary")), f"Missing summary in {path}")
         role = job["role"]
         status = data.get("status")
+        if policy_report(data):
+            self.mark_policy_block(job)
+            raise Stop(policy_notice(key, job))
+        require(data.get("blocker") != "provider_policy", f"Policy handoff requires status BLOCKED at {path}")
         require(status in ("OK", "FAIL"), f"{key} paused. {data['summary']}\nUpdate the report at {path} to resume.")
         if role not in WRITERS:
             if self.repositories:
@@ -2360,6 +2474,7 @@ class Team:
             require(data.get("findings") == [] if status == "OK" else strings(data.get("findings")),
                     f"Review status and findings disagree at {path}")
         job.pop("check_pool", None)
+        job.pop("policy_blocked", None)
         job.update(phase="returned", reply=data)
         self.checkpoint()
         return data
@@ -3138,7 +3253,7 @@ def run_status(team):
     for job in s["jobs"].values():
         if "reply" not in job:
             path = Path(job["result"])
-            if path.is_file() and read(path).get("status") == "BLOCKED":
+            if job.get("policy_blocked") or (path.is_file() and read(path).get("status") == "BLOCKED"):
                 return "blocked"
     if running(team.root):
         return "blocked" if s.get("agent_blocked") else "running"
@@ -3857,7 +3972,9 @@ HELP_TOPICS = {
         ("/status [--plain]", "Show progress, checks and the current candidate.",
          "Use /status --plain to see every round, commit and path."),
         ("/agents [JOB]", "List jobs or inspect one agent's handoff.",
-         "Find a job ID with /agents, then try /agents r0-lead."),
+         "Find a job ID with /agents, then try /agents r0-lead. If a report is missing, inspect the original tab. "
+         "If a provider safety notice prevented completion, ask for a BLOCKED handoff with blocker provider_policy "
+         "when permitted. Resolve access or scope before resuming. No check is waived."),
         ("/permissions", "Find agents waiting for approval or input.",
          "Answer prompts in the original agent tab. This command grants no permissions."),
         ("/repos", "List repositories and their pinned commits.",
@@ -4365,7 +4482,7 @@ def edit_role(models, name, old, inherited):
                            if k != "default" and strings(ids) and all(model_ok(provider, m) for m in ids)]
                 options.append(("default", "CLI default"))
             elif field == "effort":
-                options = [(x, x) for x in ("default", "minimal", "low", "medium", "high", "xhigh")]
+                options = [(x, x) for x in ("default", *EFFORTS)]
             else:
                 options = [(x, x) for x in ("wait", "ask", "pause")]
                 options += [(p, "Allow transfer to " + p) for p in PROVIDERS if p != provider]

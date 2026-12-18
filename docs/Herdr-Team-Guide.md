@@ -269,6 +269,15 @@ Model names are preferences. `herdteam doctor` prints the actual selections and 
 
 Only the assigned writers launch. Every job gets separate QA and review. Mixed teams use cross-provider review by default. The supervisor performs Git integration deterministically. A model never chooses arbitrary shell commands for the supervisor to run.
 
+### Codex reasoning profiles
+
+When a Codex role uses an explicit model and reasoning effort, HerdTeam checks the installed CLI for [file-based profiles](https://developers.openai.com/codex/config-advanced/#profiles). It creates one private file per effort level on first use. For example, a high-effort reviewer uses `--profile herdteam-effort-high` and reads `$CODEX_HOME/herdteam-effort-high.config.toml`. The default directory is `~/.codex`. The file contains one setting, `model_reasoning_effort = "high"`.
+
+- The team editor, built-in presets and custom presets all use the same launch path. Existing tabs keep their startup options. With the CLI default model or no effort selection, HerdTeam leaves the effort to Codex.
+- HerdTeam never edits your `config.toml`. If the profile name belongs to a different file or a symlink, startup stops. Inspect the conflict and keep any personal settings under another name before resuming. Use the same absolute `CODEX_HOME` for the supervisor and Herdr.
+- Older CLIs without file-based profiles keep the legacy `-c model_reasoning_effort` override. Automatic approval mode still passes a separate per-launch trust setting for the verified checkout.
+- The small profile files persist across upgrades. You may remove these specific generated files when no agent is using them. HerdTeam creates them again on demand.
+
 ### Control cost and autonomy
 
 | Option | Effect |
@@ -451,7 +460,17 @@ Append `--dry-run` to `fallback` or `reassign` to preview the change. You can us
 
 The example requires cross-provider review and caps automatic transfers per run. The cap counts assignments, not monetary cost. Shared roles must be eligible for every selected repository. Under these example restrictions a cross-provider review covering `web` may have to wait. Without stricter rules, choosing a single provider or authorizing a same-provider reviewer keeps separate tabs, checkouts and mailboxes for writing, QA and review. The draft identifies reduced provider diversity.
 
-**Missing review report.** Use `/agents r2-review` with the job ID shown on your dashboard. Check the tab for a question or an active turn. If the reviewer finished without a report, close its tab and resume. On resume or when applying routes, HerdTeam can replace a confirmed closed review or security agent once in a fresh checkout. It still checks quota, provider policy and the candidate commit. A valid report that arrives first takes precedence. An idle prompt or a failed status query alone cannot trigger a replacement. If another attempt closes without a report, inspect it before using `/retry r2-review` or `/reassign r2-review codex`. Resume if paused.
+### When a provider withholds a response
+
+An idle tab with no report can mean an interrupted turn, an unanswered prompt or a provider safety restriction. Inspect `/agents JOB` and the original tab before closing it. HerdTeam does not read terminal text. A notice visible only in the provider UI cannot be identified automatically.
+
+If access restrictions prevent a required check, ask the agent to report the unfinished check if permitted. It should write its original candidate SHA, a short safe summary, `"status": "BLOCKED"` and `"blocker": "provider_policy"`. A structured policy signal from Herdr can also put the job on hold. The dashboard shows **Policy** and `/providers --json` identifies the affected job. This leaves other providers' allowances alone.
+
+1. Resolve the restriction with the provider. For Codex, see [OpenAI's guidance on additional safety checks](https://help.openai.com/en/articles/20001326). If the task itself needs to change, use `/steer` to propose a permitted revision.
+2. For an unchanged task, have the original agent finish the required checks and replace the blocked handoff. Use `/resume` in the original workspace. Completed checks stay in place.
+3. If access is restored but the original agent has closed, explicitly request `/retry JOB` on the same provider and resume. A policy hold suppresses automatic retries, reassignment and quota fallback. Every review still needs a verified result.
+
+**Missing review report.** Use `/agents r2-review` with the job ID shown on your dashboard. Check the tab for a question or an active turn. If the reviewer finished without a report, close its tab and resume. On resume or when applying routes, HerdTeam can replace a confirmed closed review or security agent once in a fresh checkout when there is no policy hold. It still checks quota, provider policy and the candidate commit. A valid report that arrives first takes precedence. An idle prompt or a failed status query alone cannot trigger a replacement. If another attempt closes without a report, inspect it before using `/retry r2-review` or `/reassign r2-review codex`. Resume if paused.
 
 **Interrupted work.** Inspect the original tab and mailbox first. Close the earlier agent before handing off. A verified report wins over a pending transfer. An ambiguous submission requires inspection and is never automatically resent. A replacement starts from pinned commits, including completed increments, in a fresh checkout. Uncommitted edits stay in the old checkout for manual recovery and are excluded from the replacement. Late reports from retired attempts cannot pass the gate. Cleanup still checks their worktrees for retained changes.
 
