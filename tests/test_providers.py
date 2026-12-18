@@ -152,6 +152,47 @@ class ProviderTests(WorkflowFixture):
         with self.assertRaisesRegex(ht.Stop, "Retained changes"):
             ht.cleanup_plan(ht.existing(self.sid))
 
+    def test_tui_closed_review_retries_once_then_needs_operator(self):
+        self.team.dispatch("r2-review", "review", self.team.s["base"], {})
+
+        def closed(*args, **kwargs):
+            if args[:2] == ("agent", "get"):
+                raise ht.Stop("gone")
+            if args[:2] == ("agent", "list"):
+                return {"agents": []}
+            return self.agents(*args, **kwargs)
+
+        with patch.object(ht, "herdr", closed):
+            job = self.team.s["jobs"]["r2-review"]
+            Path(job["result"]).unlink()
+            resumed = ht.existing(self.sid)
+            resumed.collect("r2-review")
+            replacement = resumed.s["jobs"]["r2-review"]
+            self.assertEqual(replacement["attempt"], 2)
+            replacement.pop("reply")
+            replacement["phase"] = "sent"
+            Path(replacement["result"]).unlink()
+            resumed.checkpoint()
+            with self.assertRaisesRegex(ht.Stop, "/retry r2-review"):
+                ht.existing(self.sid).collect("r2-review")
+        self.assertEqual(len(self.agents.briefs), 2)
+
+    def test_mixed_resume_preserves_requested_reassignment(self):
+        self.team.dispatch("r2-review", "review", self.team.s["base"], {})
+        job = self.team.s["jobs"]["r2-review"]
+        Path(job["result"]).unlink()
+        ht.main(["reassign", self.sid, "r2-review", "codex"])
+
+        def collect(team, ui, repairs):
+            with patch.object(team, "released", return_value=True), patch.object(team, "agent_record", return_value={}):
+                team.collect("r2-review")
+
+        with patch.object(ht, "execute_run", side_effect=collect):
+            ht.main(["resume", self.sid, "--provider", "mixed"])
+        saved = ht.existing(self.sid).s["jobs"]["r2-review"]
+        self.assertEqual(saved["route"]["kind"], "codex")
+        self.assertEqual(saved["attempt"], 2)
+
     def test_strict_review_and_denied_repository(self):
         self.team.s["routing"] = dict(cross_provider=True)
         with self.assertRaisesRegex(ht.Stop, "different provider"):
