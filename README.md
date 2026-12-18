@@ -75,6 +75,18 @@ No separate uninstall step is needed. Future upgrades use the original checkout 
 
 All 15 skills assigned by [team.json](team.json) are included in [skills/](skills/README.md). Each agent gets its assigned instructions and supporting files in its run directory. Neither provider requires a separate skill installation. `herdteam doctor` lists each role and its available skills.
 
+## Choose a session preset
+
+Press **P** on a session or type `/preset` inside it. **Balanced** keeps Astra for planning and security, **Economy** favors Sol and Hydrogen for routine work, and **Quality** uses Astra for more engineering tasks. The settings stay with that session. Use **Default** to return to your saved team.
+
+```sh
+herdteam run --preset balanced --agy-reserve 20 "Add CSV export"
+herdteam preset SESSION_ID quality --dry-run
+herdteam preset SESSION_ID quality
+```
+
+Presets enable approved provider fallbacks. Below 20% remaining in either AGY window, new eligible tasks can move to Codex to save AGY for review. Use `/preset reserve 0` to turn this off for future requests. Existing runs keep their settings. See [session presets and review reserve](docs/Herdr-Team-Guide.md#session-presets-and-review-reserve) for role choices, evidence and limits.
+
 ## When one provider runs out of quota
 
 HerdTeam checks the selected CLIs for remaining quota and reset times before dispatch. Check both accounts without starting a run with `herdteam usage`. Inside a session, use `/usage --refresh`. Missing values stay unknown. Only an approved fallback can move a task automatically.
