@@ -86,7 +86,8 @@ class PresetTests(WorkflowFixture):
             ht.session_console(sid, False)
         self.assertEqual(ht.session_plan(team.s, ht.read_controls(team))[1:], ("mixed", "balanced", 22))
         with patch.object(ht.sys.stdin, "isatty", return_value=True), \
-                patch.object(ht, "settings_menu", side_effect=["session", "backend", False, "codex", "sol", "low", "wait"]), \
+                patch.object(ht, "settings_menu", side_effect=[
+                    "session", "backend", "effort", "low", ":done", ":save", ":back", ":back"]), \
                 patch("builtins.input", return_value="save"):
             ht.team_editor(team)
         self.assertEqual(ht.session_plan(team.s, ht.read_controls(team))[0]["backend"]["effort"], "low")

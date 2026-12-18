@@ -177,6 +177,16 @@ exec "$REAL_GIT" "$@"
         self.cli("upgrade", "--local")
         self.assertFalse(self.backups())
 
+    def test_custom_presets_and_default_survive_upgrade(self):
+        path = self.dest / "team.json"
+        config = json.loads(path.read_text())
+        config.update(default_preset="office", presets={"office": {
+            "reserve": 35, "roles": {"frontend": {"kind": "codex", "model": "sol", "effort": "medium"}}}})
+        path.write_text(json.dumps(config))
+        self.cli("upgrade", "--local")
+        self.assertEqual(json.loads(path.read_text()), config)
+        self.assertIn("New sessions · office", self.cli("preset").stdout)
+
     def test_per_role_routing_survives_upgrade(self):
         path = self.dest / "team.json"
         config = json.loads(path.read_text())

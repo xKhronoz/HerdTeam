@@ -75,6 +75,12 @@ No separate uninstall step is needed. Future upgrades use the original checkout 
 
 All 15 skills assigned by [team.json](team.json) are included in [skills/](skills/README.md). Each agent gets its assigned instructions and supporting files in its run directory. Neither provider requires a separate skill installation. `herdteam doctor` lists each role and its available skills.
 
+## Customize your team
+
+Press **S** on the home screen or use `/team` in a session. Choose **Custom presets → Create preset from a team**. Copy the base team, a built-in preset or a saved preset. Edit several roles and the AGY review reserve together. **Esc** goes back one screen. Press **S** in the role list to review changes and type `save`. The editor stays open.
+
+In **Team settings → New-session default**, choose which team to use for future sessions. Existing sessions keep their own settings. Run `herdteam preset` to see the default and available names. Use `--preset default` to start with the base team for one session. See [custom presets](docs/Herdr-Team-Guide.md#custom-presets-and-the-new-session-default) for examples.
+
 ## Choose a session preset
 
 Press **P** on a session or type `/preset` inside it. **Balanced** keeps Astra for planning and security, **Economy** favors Sol and Hydrogen for routine work, and **Quality** uses Astra for more engineering tasks. The settings stay with that session. Use **Default** to return to your saved team.
@@ -85,7 +91,7 @@ herdteam preset SESSION_ID quality --dry-run
 herdteam preset SESSION_ID quality
 ```
 
-Presets enable approved provider fallbacks. Below 20% remaining in either AGY window, new eligible tasks can move to Codex to save AGY for review. Use `/preset reserve 0` to turn this off for future requests. Existing runs keep their settings. See [session presets and review reserve](docs/Herdr-Team-Guide.md#session-presets-and-review-reserve) for role choices, evidence and limits.
+Built-in presets enable approved provider fallbacks. Below 20% remaining in either AGY window, new eligible tasks can move to Codex to save AGY for review. Use `/preset reserve 0` to turn this off for future requests. Existing runs keep their settings. See [session presets and review reserve](docs/Herdr-Team-Guide.md#session-presets-and-review-reserve) for role choices, evidence and limits.
 
 ## When one provider runs out of quota
 

@@ -189,20 +189,42 @@ def validate_policy(spec, policy):
                 "Use wait, ask, pause, the other provider or model:ID.")
 
 
-def validate_team(config):
-    roles = config.get("roles")
+def validate_roles(roles, models):
     require(isinstance(roles, dict) and set((*WRITERS, *REVIEW_WRITER, "lead", "qa", "security", "release")) <= roles.keys()
-            and isinstance(config.get("models"), dict), "Incomplete team configuration.")
+            and isinstance(models, dict), "Incomplete team configuration.")
     for key, spec in roles.items():
         require(isinstance(spec, dict) and spec.get("kind") in PROVIDERS and isinstance(spec.get("model"), str)
                 and isinstance(spec.get("skills"), list) and nonempty(spec.get("mission")), f"Invalid role {key}")
-        family = config["models"].get(spec["model"])
+        family = models.get(spec["model"])
         require(strings(family) and all(model_ok(spec["kind"], m) for m in family),
                 f"Choose a compatible model family for {key}.")
         require("effort" not in spec or (spec["kind"] == "codex" and spec["effort"] in
                 ("minimal", "low", "medium", "high", "xhigh")), f"Invalid effort for {key}")
         require(isinstance(spec.get("fallback", "wait"), str), "Invalid fallback setting")
         validate_policy(spec, spec.get("fallback", "wait"))
+
+
+def validate_preset_name(name):
+    require(isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name)
+            and name not in (*PRESETS, "default", "reserve"),
+            "Use a unique 1–32 character name starting with a letter. Use lowercase letters, digits, _ or -.")
+
+
+def validate_team(config):
+    validate_roles(config.get("roles"), config.get("models"))
+    presets = config.get("presets", {})
+    require(isinstance(presets, dict), "Expected named presets in team.json.")
+    for name, preset in presets.items():
+        validate_preset_name(name)
+        require(isinstance(preset, dict) and isinstance(preset.get("roles"), dict)
+                and type(preset.get("reserve")) is int, f"Invalid preset {name}.")
+        reserve_percent(preset["reserve"])
+        for key, fields in preset["roles"].items():
+            require(key in config["roles"] and isinstance(fields, dict) and set(fields) <= set(ROUTING_FIELDS),
+                    f"Invalid routing fields for {name} / {key}.")
+        validate_roles(custom_roles(config["roles"], preset), config["models"])
+    require(config.get("default_preset", "default") in ("default", *PRESETS, *presets),
+            "Unknown default_preset in team.json.")
     rules = config.get("routing", {})
     require(isinstance(rules, dict) and type(rules.get("cross_provider", False)) is bool
             and type(rules.get("max_fallbacks", 10)) is int and rules.get("max_fallbacks", 10) >= 0
@@ -220,9 +242,29 @@ def reserve_percent(value):
     return value
 
 
+def custom_roles(baseline, preset):
+    roles = dict(baseline)
+    for key, fields in preset["roles"].items():
+        require(key in baseline, f"Session lacks preset role {key}.")
+        roles[key] = routing_fields(baseline[key], fields)
+    return roles
+
+
 def build_preset(name, baseline, config, rules, reserve=None):
     """Freeze only routing preferences. Keep local role contracts, skills and access restrictions."""
-    require(name in PRESETS, "Choose balanced, economy or quality.")
+    custom = config.get("presets", {}).get(name)
+    if custom:
+        roles = custom_roles(baseline, custom)
+        validate_roles(roles, config["models"])
+        for key, role in roles.items():
+            roles[key] = dict(role, choices=config["models"][role["model"]], selected="")
+            if key in REVIEW_WRITER and rules.get("cross_provider"):
+                require(role["kind"] != REVIEW_WRITER[key], f"{key} requires a different provider.")
+                if role.get("fallback") == REVIEW_WRITER[key]:
+                    roles[key]["fallback"] = "wait"
+        threshold = custom["reserve"] if reserve is None else reserve
+        return dict(name=name, roles=roles, reserve=reserve_percent(threshold))
+    require(name in PRESETS, "Unknown preset. List available names with herdteam preset.")
     economy, quality = name == "economy", name == "quality"
     engineer = "astra" if quality else "sol"
     lead = "sol" if economy else "astra"
@@ -250,7 +292,7 @@ def build_preset(name, baseline, config, rules, reserve=None):
         if level:
             fields["effort"] = level
         roles[key] = dict(routing_fields(baseline[key], fields), choices=config["models"][family], selected="")
-    validate_team(dict(config, roles=roles, routing=rules))
+    validate_roles(roles, config["models"])
     threshold = rules.get("agy_review_reserve", DEFAULT_RESERVE) if reserve is None else reserve
     return dict(name=name, roles=roles, reserve=reserve_percent(threshold))
 
@@ -415,7 +457,13 @@ def doctor(lead=None, provider='mixed'):
             for line in command("herdr", "integration", "status").splitlines():
                 if line.startswith(("codex:", "antigravity-cli:")):
                     print(line.split(" (/")[0])
-    show_roles(routed(route(read(CONFIG), model_catalog(providers), lead), provider))
+    config = read(CONFIG)
+    validate_team(config)
+    name = config.get("default_preset", "default")
+    print("New session preset ·", name)
+    if name != "default":
+        config["roles"] = build_preset(name, config["roles"], config, config.get("routing", {}))["roles"]
+    show_roles(routed(route(config, model_catalog(providers), lead), provider))
 
 
 def nonempty(s):
@@ -2634,7 +2682,9 @@ def launch(args):
     require(not args.lead or mode in ("mixed", args.lead), "--lead conflicts with --provider.")
     config = read(CONFIG)
     validate_team(config)
-    preset = getattr(args, "preset", None)
+    preset = getattr(args, "preset", None) or config.get("default_preset", "default")
+    if preset == "default":
+        preset = None
     reserve = getattr(args, "agy_reserve", None)
     rules = config.get("routing", {})
     data = dict(version=1, tasks=[], requests=[])
@@ -3754,8 +3804,8 @@ HELP_TOPICS = {
          "Use the proposal ID from /steering. The decision stays in history."),
     ]),
     "capacity": ("Team settings, providers and recovery", [
-        ("/team", "Edit providers and models by role.",
-         "Choose installation, session or run settings. Saving defaults leaves active jobs alone."),
+        ("/team", "Edit teams, custom presets and the new-session default.",
+         "Choose Custom presets to copy or edit a team. Save several changes together. Esc goes back one screen."),
         ("/preset [NAME] [PERCENT]", "Choose a team for future requests.",
          "Try /preset balanced 20, /preset economy or /preset quality. Use /preset default to restore saved settings. "
          "Use /preset reserve 0 to disable proactive routing."),
@@ -4090,9 +4140,9 @@ def session_console(identifier, ui):
             print("HerdTeam ·", display_text(error))
 
 
-def settings_menu(title, options, details=""):
-    """A small scrollable picker. Escape cancels without writing any settings."""
-    pos = 0
+def settings_menu(title, options, details="", *, initial=None):
+    """A scrollable picker. Callers handle Back at the immediately enclosing screen."""
+    pos = next((i for i, (key, _) in enumerate(options) if key == initial), 0)
     try:
         sys.stdout.write("\033[?1049h")
         while True:
@@ -4105,7 +4155,7 @@ def settings_menu(title, options, details=""):
                 line = cell(("› " if idx == pos else "  ") + label, width, pad=False)
                 lines.append(terminal_style(line, "1;36", True) if idx == pos else line)
             hint = details(options[pos][0]) if callable(details) else details
-            lines.extend(["", cell(hint, width, pad=False), cell("↑↓ Select   Enter Choose   Esc Cancel", width, pad=False)])
+            lines.extend(["", cell(hint, width, pad=False), cell("↑↓ Select   Enter Choose   Esc Back", width, pad=False)])
             sys.stdout.write("\033[H\033[2J" + "\n".join(lines))
             sys.stdout.flush()
             key = home_key()
@@ -4113,6 +4163,8 @@ def settings_menu(title, options, details=""):
                 raise KeyboardInterrupt
             if key in ("\r", "\n"):
                 return options[pos][0]
+            if key == "s" and any(value == ":save" for value, _ in options):
+                return ":save"
             if key in ("j", "k"):
                 pos = (pos + (1 if key == "j" else -1)) % len(options)
     finally:
@@ -4137,26 +4189,91 @@ def routing_fields(role, source):
             **{k: source[k] for k in ROUTING_FIELDS if k in source}}
 
 
-def edit_role(config, name, old):
-    provider = settings_menu(f"{name} / Provider", [(p, p) for p in PROVIDERS], "Current · " + old["kind"])
-    role = provider_role(old, provider)
-    families = [(k, k + " · " + ", ".join(ids)) for k, ids in config["models"].items()
-                if strings(ids) and all(model_ok(provider, m) for m in ids)]
-    role["model"] = settings_menu(f"{name} / Model family", families + [("default", "CLI default")],
-                                  "Availability checked before dispatch")
-    if role["model"] == "default":
-        config["models"].setdefault("default", ["default"])
-    role.pop("effort", None)
-    if provider == "codex" and role["model"] != "default":
-        effort = settings_menu(f"{name} / Reasoning effort",
-                               [(x, x) for x in ("default", "low", "medium", "high", "xhigh")])
-        if effort != "default":
-            role["effort"] = effort
-    policies = [(x, x) for x in ("wait", "ask", "pause")]
-    policies += [(p, "Allow transfer to " + p) for p in PROVIDERS if p != provider]
-    policies += [("model:" + m, "Alternate model · " + m) for m in dict.fromkeys(
-        m for _, ids in config["models"].items() for m in ids if m != "default" and model_ok(provider, m))]
-    role["fallback"] = settings_menu(f"{name} / Quota fallback", policies, "Current · " + old.get("fallback", "wait"))
+def settings_input(prompt):
+    """Read short ASCII settings values. Esc returns immediately, even at a text prompt."""
+    if not terminal_ui() or not sys.stdin.isatty():
+        return input(prompt).strip()
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    value = ""
+    print(prompt, end="", flush=True)
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        while True:
+            key = os.read(fd, 1)
+            if key in (b"", b"\x04"):
+                raise EOFError
+            if key == b"\x1b":
+                if select.select([fd], [], [], .08)[0] and os.read(fd, 1) in (b"[", b"O"):
+                    while select.select([fd], [], [], .08)[0]:
+                        if b"@" <= os.read(fd, 1) <= b"~":
+                            break
+                    continue
+                raise KeyboardInterrupt
+            if key in (b"\r", b"\n"):
+                return value.strip()
+            if key in (b"\x7f", b"\x08") and value:
+                value = value[:-1]
+                print("\b \b", end="", flush=True)
+            elif b" " <= key <= b"~":
+                value += key.decode()
+                print(value[-1], end="", flush=True)
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, old)
+        print()
+
+
+def edit_role(models, name, old, inherited):
+    """Each field opens its own picker. Back preserves the draft at the parent level."""
+    role = dict(old)
+    field = "kind"
+    while True:
+        provider = role["kind"]
+        fields = [("kind", f"Provider         {provider}"), ("model", f"Model family     {role['model']}")]
+        if provider == "codex" and role["model"] != "default":
+            fields.append(("effort", "Reasoning        " + role.get("effort", "default")))
+        fields.append(("fallback", "Quota fallback   " + role.get("fallback", "wait")))
+        if inherited:
+            fields.append((":reset", "Reset role to inherited settings"))
+        fields.append((":done", "Back to team"))
+        try:
+            field = settings_menu(f"Edit role / {name}", fields, "Changes stay in the draft until saved.", initial=field)
+        except KeyboardInterrupt:
+            break
+        try:
+            if field == ":done":
+                break
+            if field == ":reset":
+                role = routing_fields(old, inherited)
+                continue
+            if field == "kind":
+                selected = settings_menu(f"{name} / Provider", [(p, p) for p in PROVIDERS],
+                                         "Switching providers resets model, effort and fallback.", initial=provider)
+                if selected != provider:
+                    role = provider_role(role, selected)
+                    if role["model"] not in models:
+                        role["model"] = "default"
+                continue
+            if field == "model":
+                options = [(k, k + " · " + ", ".join(ids)) for k, ids in models.items()
+                           if k != "default" and strings(ids) and all(model_ok(provider, m) for m in ids)]
+                options.append(("default", "CLI default"))
+            elif field == "effort":
+                options = [(x, x) for x in ("default", "minimal", "low", "medium", "high", "xhigh")]
+            else:
+                options = [(x, x) for x in ("wait", "ask", "pause")]
+                options += [(p, "Allow transfer to " + p) for p in PROVIDERS if p != provider]
+                options += [("model:" + m, "Alternate model · " + m) for m in dict.fromkeys(
+                    m for ids in models.values() if strings(ids) for m in ids if m != "default" and model_ok(provider, m))]
+            value = settings_menu(f"{name} / {field}", options, initial=role.get(field, "wait" if field == "fallback" else "default"))
+            if field == "effort" and value == "default":
+                role.pop("effort", None)
+            else:
+                role[field] = value
+            if role["model"] == "default":
+                role.pop("effort", None)
+        except KeyboardInterrupt:
+            continue
     return routing_fields(old, role)
 
 
@@ -4165,15 +4282,28 @@ def describe_role(role):
             f" · fallback {role.get('fallback', 'wait')}")
 
 
-def preset_picker(current):
-    options = [("default", "Default · use saved team settings")]
-    options += [(key, f"{key.title():10} {description}") for key, description in PRESETS.items()]
-    return settings_menu("Session preset", options,
-                         f"Current · {current}   |   Presets allow provider fallback except lead and security")
+def preset_options(config):
+    options = [("default", "default    Base team · use saved routing without a preset")]
+    options.extend((key, f"{key:10} {description}") for key, description in PRESETS.items())
+    options.extend((key, f"{key} · custom · AGY reserve {item['reserve']}%")
+                   for key, item in config.get("presets", {}).items())
+    return options
+
+
+def preset_picker(current, config=None, title="Session preset"):
+    while True:
+        options = preset_options(config if config is not None else read(CONFIG))
+        if config is None:
+            options.append((":manage", "Create or edit custom presets…"))
+        choice = settings_menu(title, options, f"Current · {current}   |   Check provider access before saving",
+                               initial=current)
+        if choice != ":manage":
+            return choice
+        custom_presets()
 
 
 def prompt_reserve(default):
-    answer = input(f"AGY review reserve in % (0 disables) [{default}] > ").strip()
+    answer = settings_input(f"AGY review reserve in % (0 disables) [{default}] > ")
     return reserve_percent(answer or default)
 
 
@@ -4181,7 +4311,7 @@ def preset_command(team, name=None, reserve=None, *, interactive=False, dry_run=
     """Preview the next request without changing the current run or querying providers."""
     s = team.s
     data = read_controls(team)
-    _, _, current, threshold = session_plan(s, data)
+    _, _, current, _ = session_plan(s, data)
     print(preset_summary(s, data))
     if interactive and not name and reserve is None:
         name = preset_picker(current)
@@ -4194,11 +4324,13 @@ def preset_command(team, name=None, reserve=None, *, interactive=False, dry_run=
         validate_team(config)
         rules = s.get("routing", {})
         previous = data.get("preset", data).get("reserve")
+        if name in config.get("presets", {}):
+            previous = None
         updated["preset"] = build_preset(name, s.get("baseline", team.roles), config, rules, previous)
     elif "preset" in data:
         updated["preset"] = dict(data["preset"])
     if interactive and reserve is None and name != "default":
-        reserve = prompt_reserve(threshold if name == current else session_plan(s, updated)[3])
+        reserve = prompt_reserve(session_plan(s, updated)[3])
     if reserve is not None:
         updated.get("preset", updated)["reserve"] = reserve_percent(reserve)
     roles, mode, label, threshold = session_plan(s, updated)
@@ -4218,7 +4350,7 @@ def preset_command(team, name=None, reserve=None, *, interactive=False, dry_run=
     if name and data.get("preset", {}).get("session_roles"):
         print("Selecting a preset replaces edits to the previous preset.")
     print("Applies to future requests and queued tasks. The current run keeps its settings.")
-    if interactive and input("Type save to confirm provider access and routing > ").strip() != "save":
+    if interactive and not confirm_settings(False):
         print("Settings unchanged.")
         return
     rid = s["id"]
@@ -4230,106 +4362,267 @@ def preset_command(team, name=None, reserve=None, *, interactive=False, dry_run=
     print(f"Saved session preset · {label} · AGY reserve {threshold}%")
 
 
-def team_editor(team=None):
-    try:
-        edit_team(team)
-    except (KeyboardInterrupt, EOFError):
-        print("Settings unchanged.")
+def confirm_settings(local_file):
+    if local_file and CONFIG != HERE / "team.json":
+        if settings_input(f"External file {CONFIG}. Type edit to select it > ") != "edit":
+            return False
+    return settings_input("Type save to confirm provider access and routing > ") == "save"
 
 
-def edit_team(team):
-    require(sys.stdin.isatty(), "Team settings requires an interactive terminal.")
-    scopes = [("installation", "Installation · new sessions")]
-    data = {}
-    if team:
-        data = read_controls(team)
-        scopes.insert(0, ("preset", "Preset · choose a team and AGY review reserve"))
-        scopes.insert(0, ("session", "Session · future requests"))
-        if not team.s.get("candidate") and not running(team.root):
-            scopes.insert(0, ("run", "Run · unfinished work and repairs"))
-    scope = settings_menu("Team settings / Save to", scopes, str(CONFIG))
-    if scope == "preset":
-        preset_command(team, interactive=True)
-        return
-    before = read(CONFIG)
-    validate_team(before)
-    config = dict(before, models=dict(before["models"]), roles=dict(before["roles"]))
-    installed = config["roles"]
-    if scope == "installation":
-        baseline = HERE / ".defaults.json"
-        inherited = read(baseline)["roles"] if baseline.exists() else {}
-    else:
-        base = data.get("preset", {}).get("roles", team.s.get("baseline", team.roles))
-        preferences = session_plan(team.s, data)[0]
-        inherited = base if scope == "session" else preferences
-        installed = preferences if scope == "session" else team.roles
-        config["roles"] = {k: dict(v) for k, v in installed.items()}
-        for v in installed.values():
-            if v.get("choices"):
-                config["models"].setdefault(v["model"], v["choices"])
-    options = [(k, f"{k:15} {describe_role(v)}") for k, v in installed.items()]
-    options += [("*", "Reset all routing fields")]
-    if team and scope != "installation":
-        options += [("@", "Whole team · mixed, Codex or AGY")]
-    def hint(k):
-        if k in REVIEW_WRITER:
-            return f"Reviews {REVIEW_WRITER[k]} work · separate agent"
-        return describe_role(installed[k]) if k in installed else scope
-    key = settings_menu(f"Team settings / {scope}", options, hint)
-    mode = None
-    if key == "@":
-        mode = settings_menu("Provider for all roles", [(p, p) for p in MODES])
-        config["roles"] = routed(preferences, mode)
-    else:
-        reset = key == "*" or settings_menu(key, [(False, "Edit routing"), (True, "Reset routing")])
-        for k in installed if key == "*" else [key]:
-            if reset:
-                require(k in inherited, f"No installed defaults for {k}.")
-                config["roles"][k] = routing_fields(installed[k], inherited[k])
-            else:
-                config["roles"][k] = edit_role(config, k, installed[k])
-            if scope != "installation":
-                role = config["roles"][k]
-                config["roles"][k] = dict(role, selected="", choices=config["models"][role["model"]])
-    validate_team(config)
-    print(f"\nTeam settings · {scope} · {CONFIG}")
-    for k, role in config["roles"].items():
-        if role != installed[k] or k == key:
-            print(f"{k}  {describe_role(installed[k])}\n  → {describe_role(role)}")
-        override = os.getenv("HERDTEAM_MODEL_" + k.upper().replace("-", "_"))
+def preview_routes(roles, original=None):
+    for key, spec in roles.items():
+        if original is None or spec != original[key]:
+            if original:
+                print(f"{key:14} {describe_role(original[key])}")
+            print(f"{'  →' if original else key:14} {describe_role(spec)}")
+        override = os.getenv("HERDTEAM_MODEL_" + key.upper().replace("-", "_"))
         if override:
-            require(model_ok(role["kind"], override), f"Incompatible environment override for {k}.")
-            print(f"  {k} · environment override {display_text(override)} (unsaved)")
-    provider_summary(config["roles"])
-    if scope == "installation":
-        if CONFIG != HERE / "team.json":
-            require(input(f"External file {CONFIG}. Type edit to select it > ").strip() == "edit", "Cancelled.")
-    else:
-        print("Current jobs keep their evidence. Transfers require closed agents.")
-    if input("Type save to confirm provider access and routing > ").strip() != "save":
-        return
-    if scope == "installation":
-        save_settings(CONFIG, before, config)
-        return
+            print(f"  {key} · environment override {display_text(override)} (unsaved)")
+            require(model_ok(spec["kind"], override), f"Incompatible environment override for {key}.")
+
+
+def save_team_draft(team, data, scope, roles, changed, mode):
     rid = team.s["id"]
     with locked_session(rid), controls(rid, rid) as (session, latest):
         require(data == latest and team.s == session.latest.s, "Session changed. Reopen settings.")
         if scope == "session":
-            latest = latest.get("preset", latest)
-            if mode:
-                latest["default_provider"] = mode
-            else:
-                latest["default_provider"] = "mixed"
-                for k in installed if key == "*" else [key]:
-                    if reset:
-                        latest.setdefault("session_roles", {}).pop(k, None)
-                    else:
-                        latest.setdefault("session_roles", {})[k] = config["roles"][k]
+            layer = latest.get("preset", latest)
+            layer["default_provider"] = mode
+            overrides = layer.setdefault("session_roles", {})
+            base = layer.get("roles", team.s.get("baseline", team.roles))
+            for key in changed:
+                if routing_fields(base[key], roles[key]) == base[key]:
+                    overrides.pop(key, None)
+                else:
+                    overrides[key] = roles[key]
         else:
-            change_routes(session.latest, mode or "mixed", config["roles"])
+            change_routes(session.latest, mode, routed(roles, mode))
             latest.get("transfers", {}).pop(rid, None)
             latest.get("policies", {}).pop(rid, None)
-        print(f"Saved {scope} settings.")
+
+
+def edit_draft(team, scope, before, *, name=None, template=None):
+    """Keep edits in memory until one explicit save. Reload the saved scope after committing."""
+    models = dict(before["models"])
+    roles = before["roles"]
+    reserve = None
+    mode = "mixed"
+    creating = scope == "custom" and template is not None
+    if scope == "custom":
+        source = template if creating else name
+        inherited = roles
+        if source == "default":
+            reserve = before.get("routing", {}).get("agy_review_reserve", 0)
+        else:
+            plan = build_preset(source, roles, before, before.get("routing", {}))
+            roles, reserve = plan["roles"], plan["reserve"]
+    elif scope == "installation":
+        defaults = HERE / ".defaults.json"
+        inherited = read(defaults)["roles"] if defaults.exists() else {}
+    else:
+        data = read_controls(team)
+        preferences, mode, _, _ = session_plan(team.s, data)
+        if scope == "session":
+            inherited = data.get("preset", {}).get("roles", team.s.get("baseline", team.roles))
+            roles = preferences
+        else:
+            inherited = preferences
+            roles, mode = team.roles, team.s.get("mode", "mixed")
+        for role in (*roles.values(), *inherited.values()):
+            if role.get("choices"):
+                models.setdefault(role["model"], role["choices"])
+    original, old_reserve, old_mode = roles, reserve, mode
+    roles = dict(original)
+    title = "Custom preset / " + name if name else "Team settings / " + scope
+    focus = None
+    notice = "New preset" if creating else ""
+    while True:
+        changed = [key for key, role in roles.items() if routing_fields(original[key], role) != original[key]]
+        dirty = creating or bool(changed) or reserve != old_reserve or mode != old_mode
+        options = [(k, f"{'*' if k in changed else ' '} {k:14} {describe_role(v)}") for k, v in roles.items()]
+        if scope == "custom":
+            options.append((":reserve", f"AGY review reserve · {reserve}%"))
+        if scope in ("session", "run"):
+            options.append((":mode", "Whole team · " + mode))
+        if inherited:
+            options.append((":reset", "Reset all roles to inherited settings"))
+        options.extend([(":save", "S  Review and save"), (":back", "Back")])
+        hint = notice or ("Unsaved changes · S to review" if dirty else "Enter edits a role · S saves · Esc goes back")
+        notice = ""
+        try:
+            focus = settings_menu(title + ("  *" if dirty else ""), options, hint, initial=focus)
+        except KeyboardInterrupt:
+            focus = ":back"
+        try:
+            if focus == ":back":
+                if not dirty or settings_menu("Unsaved changes", [(False, "Keep editing"), (True, "Discard and go back")]):
+                    return False
+                continue
+            if focus == ":reserve":
+                reserve = prompt_reserve(reserve)
+                continue
+            if focus == ":mode":
+                mode = settings_menu("Provider for all roles", [(p, p) for p in MODES], initial=mode)
+                if scope == "run":
+                    roles = {k: roles[k] if k in changed else v for k, v in preferences.items()}
+                continue
+            if focus == ":reset":
+                roles = {k: routing_fields(role, inherited.get(k, role)) for k, role in roles.items()}
+                mode = "mixed"
+                continue
+            if focus != ":save":
+                updated = edit_role(models, focus, roles[focus], inherited.get(focus))
+                if updated != roles[focus]:
+                    roles[focus] = updated
+                    mode = "mixed"
+                continue
+            if not dirty:
+                notice = "No changes to save."
+                continue
+            if any(r["model"] == "default" for r in roles.values()):
+                models.setdefault("default", ["default"])
+            validate_roles(roles, models)
+            print(f"\n{title} · {mode}")
+            if scope == "custom":
+                print(f"AGY review reserve · {reserve}%")
+            preview_routes(routed(roles, mode), None if creating or mode != old_mode else original)
+            local_file = scope in ("installation", "custom")
+            if local_file:
+                after = dict(before, models=models)
+                if scope == "custom":
+                    item = dict(reserve=reserve, roles={k: routing_fields({}, v) for k, v in roles.items()})
+                    after["presets"] = {**before.get("presets", {}), name: item}
+                    build_preset(name, before["roles"], after, before.get("routing", {}))
+                    print("Saved sessions keep their own copies. Select the preset again to update them.")
+                else:
+                    after["roles"] = roles
+                validate_team(after)
+            else:
+                print("Existing reports stay pinned. Transfers require closed agents.")
+            if not confirm_settings(local_file):
+                notice = "Save cancelled. Draft retained."
+                continue
+            if local_file:
+                save_settings(CONFIG, before, after)
+                before = after
+            else:
+                for key in changed:
+                    roles[key] = dict(roles[key], selected="", choices=models[roles[key]["model"]])
+                save_team_draft(team, data, scope, roles, changed, mode)
+                team = Session(team.s["id"]).latest
+                data = read_controls(team)
+                roles = session_plan(team.s, data)[0] if scope == "session" else team.roles
+            original, old_reserve, old_mode = roles, reserve, mode
+            roles = dict(original)
+            creating = False
+            focus = None
+            notice = "Saved · keep editing or press Esc to go back"
+        except KeyboardInterrupt:
+            notice = "Cancelled. Draft retained."
+        except (Stop, OSError, ValueError) as error:
+            notice = display_text(error)
+
+
+def new_preset_name(config):
+    while True:
+        try:
+            name = settings_input("Preset name (lowercase, digits, - or _) > ")
+            if not name:
+                return None
+            validate_preset_name(name)
+            require(name not in config.get("presets", {}), "Name already in use. Choose another name.")
+            return name
+        except Stop as error:
+            print(error)
+        except KeyboardInterrupt:
+            return None
+
+
+def custom_presets():
+    focus = None
+    notice = ""
+    while True:
+        config = read(CONFIG)
+        validate_team(config)
+        options = [(":new", "Create preset from a team")]
+        options += [(k, f"{k} · AGY reserve {v['reserve']}%") for k, v in config.get("presets", {}).items()]
+        options.append((":back", "Back"))
+        try:
+            focus = settings_menu("Custom presets", options, notice or "Enter opens the editor", initial=focus)
+        except KeyboardInterrupt:
+            return
+        notice = ""
+        try:
+            if focus == ":back":
+                return
+            if focus == ":new":
+                template = config.get("default_preset", "default")
+                while True:
+                    template = preset_picker(template, config, "Copy team from")
+                    name = new_preset_name(config)
+                    if name:
+                        edit_draft(None, "custom", config, name=name, template=template)
+                        focus = name
+                        break
+            else:
+                edit_draft(None, "custom", config, name=focus)
+        except KeyboardInterrupt:
+            continue
+        except (Stop, OSError, ValueError) as error:
+            notice = display_text(error)
+
+
+def team_editor(team=None):
+    require(sys.stdin.isatty(), "Team settings requires an interactive terminal.")
+    scope = None
+    notice = ""
+    while True:
+        before = read(CONFIG)
+        validate_team(before)
+        current = before.get("default_preset", "default")
+        scopes = []
+        if team:
+            team = Session(team.s["id"]).latest
+            if not team.s.get("candidate") and not running(team.root):
+                scopes.append(("run", "Run · unfinished work and repairs"))
+            scopes.extend([("session", "Session · future requests"), ("preset", "Choose session preset")])
+        scopes += [("installation", "Base team · installation settings"),
+                   ("custom", "Custom presets · create or edit"),
+                   ("default", "New-session default · " + current), (":back", "Back")]
+        try:
+            scope = settings_menu("Team settings", scopes, notice or str(CONFIG), initial=scope)
+        except (KeyboardInterrupt, EOFError):
+            return
+        notice = ""
+        try:
+            if scope == ":back":
+                return
+            if scope == "preset":
+                preset_command(team, interactive=True)
+            elif scope == "custom":
+                custom_presets()
+            elif scope == "default":
+                name = preset_picker(current, before, "Default for new sessions")
+                if name == current:
+                    continue
+                roles = before["roles"]
+                if name != "default":
+                    plan = build_preset(name, roles, before, before.get("routing", {}))
+                    roles = plan["roles"]
+                    print(f"AGY review reserve · {plan['reserve']}%")
+                print(f"New sessions · {current} → {name}")
+                preview_routes(roles)
+                if confirm_settings(True):
+                    save_settings(CONFIG, before, dict(before, default_preset=name))
+                    notice = f"Saved · new sessions use {name}"
+            else:
+                edit_draft(team, scope, before)
+        except KeyboardInterrupt:
+            continue
+        except EOFError:
+            return
+        except (Stop, OSError, ValueError) as error:
+            notice = display_text(error)
 
 
 def home_key():
@@ -4357,7 +4650,7 @@ HOME_KEYS = {
         ("Q  or  Esc", "Leave the session manager."),
     ],
     "Work": [
-        ("S", "Team settings · choose providers and models."),
+        ("S", "Team settings · edit roles, custom presets and new-session defaults."),
         ("P", "Select the highlighted session's preset and review reserve."),
         ("N", "Start a new task in the current directory."),
         ("R", "Resume the selected session."),
@@ -4485,12 +4778,12 @@ def home():
             elif key == "n":
                 task = input(f"New task in {Path.cwd()} > ").strip()
                 if task:
-                    name = preset_picker("default")
-                    flags = []
+                    config = read(CONFIG)
+                    name = preset_picker(config.get("default_preset", "default"), config, "New session / Team")
+                    flags = ["--preset", name]
                     if name != "default":
-                        rules = read(CONFIG).get("routing", {})
-                        reserve = prompt_reserve(rules.get("agy_review_reserve", DEFAULT_RESERVE))
-                        flags = ["--preset", name, "--agy-reserve", str(reserve)]
+                        plan = build_preset(name, config["roles"], config, config.get("routing", {}))
+                        flags += ["--agy-reserve", str(prompt_reserve(plan["reserve"]))]
                     provider = settings_menu("New run / Provider", [(p, p) for p in MODES],
                                              "Mixed uses the session team. Single provider overrides this run.")
                     main(["run", "--provider", provider, *flags, "--", task])
@@ -4589,7 +4882,7 @@ def main(argv=None):
     run.add_argument("--minutes", type=int, default=45, help="Report wait per job before pausing")
     for action in (run, demo):
         action.add_argument("--name", help="Session display name")
-        action.add_argument("--preset", choices=PRESETS, help="Save a team preset for this session")
+        action.add_argument("--preset", metavar="NAME", help="Use a preset or 'default' for the base team")
         action.add_argument("--agy-reserve", type=int, metavar="PERCENT", help="Reserve AGY for review below 0–100%% (0 disables)")
         action.add_argument("--repairs", type=repair_limit, default=DEFAULT_REPAIRS, metavar="N",
                             help=f"Total repair rounds after initial work (default {DEFAULT_REPAIRS}, 0 disables)")
@@ -4636,7 +4929,7 @@ def main(argv=None):
     settings.add_argument("id", nargs="?")
     preset = cmds.add_parser("preset", help="List presets or inspect and change a session's future requests")
     preset.add_argument("id", nargs="?")
-    preset.add_argument("name", nargs="?", choices=[*PRESETS, "default"])
+    preset.add_argument("name", nargs="?", help="Built-in or custom preset, or 'default' for the base team")
     preset.add_argument("--agy-reserve", type=int, metavar="PERCENT", help="AGY review reserve from 0 to 100")
     preset.add_argument("--dry-run", action="store_true", help="Preview without saving")
     for syntax, description, _ in HELP_TOPICS["capacity"][1]:
@@ -4658,8 +4951,11 @@ def main(argv=None):
     if args.cmd == "preset":
         if not args.id:
             require(args.agy_reserve is None and not args.dry_run, "Choose a session ID.")
-            for name, detail in PRESETS.items():
-                print(f"{name:10} {detail}")
+            config = read(CONFIG)
+            validate_team(config)
+            print("New sessions ·", config.get("default_preset", "default"))
+            for _, detail in preset_options(config):
+                print(detail)
             print("Use herdteam preset SESSION_ID NAME [--agy-reserve PERCENT] [--dry-run]")
             return
         preset_command(Session(args.id).latest, args.name, args.agy_reserve, dry_run=args.dry_run)

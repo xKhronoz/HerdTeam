@@ -175,7 +175,8 @@ class ProviderTests(WorkflowFixture):
         config = ht.read(ht.CONFIG)
         config["future"] = {"keep": True}
         ht.save(path, config)
-        choices = ["installation", "frontend", False, "codex", "sol", "high", "agy"]
+        choices = ["installation", "frontend", "kind", "codex", "model", "sol", "effort", "high",
+                   "fallback", "agy", ":done", ":save", ":back", ":back"]
         with patch.object(ht, "CONFIG", path), patch.object(ht.sys.stdin, "isatty", return_value=True), \
                 patch.object(ht, "settings_menu", side_effect=choices), patch("builtins.input", side_effect=["edit", "save"]):
             ht.team_editor()
@@ -226,7 +227,9 @@ class ProviderTests(WorkflowFixture):
 
     def test_session_team_setting_is_inherited_only_by_future_requests(self):
         with patch.object(ht.sys.stdin, "isatty", return_value=True), \
-                patch.object(ht, "settings_menu", side_effect=["session", "qa", False, "codex", "sol", "high", "wait"]), \
+                patch.object(ht, "settings_menu", side_effect=[
+                    "session", "qa", "kind", "codex", "model", "sol", "effort", "high",
+                    "fallback", "wait", ":done", ":save", ":back", ":back"]), \
                 patch("builtins.input", return_value="save"):
             ht.team_editor(self.team)
         self.assertEqual(self.team.roles["qa"]["kind"], "agy")
