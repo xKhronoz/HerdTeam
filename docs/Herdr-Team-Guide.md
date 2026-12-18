@@ -34,7 +34,7 @@ agy --version
 - Use Git 2.31+ for worktrees and the [absolute Git paths](https://git-scm.com/docs/git-rev-parse/2.31.0) used during conflict recovery.
 - The Homebrew casks [codex](https://formulae.brew.sh/cask/codex) and [antigravity-cli](https://formulae.brew.sh/cask/antigravity-cli) provide the `codex` and `agy` executables. Both must be available on `PATH` inside Herdr, even with `--lead agy`. If a command is missing, check your shell's `PATH` and open a new terminal after correcting it.
 
-### Sign in to both providers
+### Sign in to your selected providers
 
 Run each login command once if needed. Follow the prompts for [Codex](https://developers.openai.com/codex/cli/reference/) and [Antigravity](https://antigravity.google/docs/install/?tab=cli). Live runs need network access and available model quota on both accounts.
 
@@ -267,7 +267,7 @@ Model names are preferences. `herdteam doctor` prints the actual selections and 
 | Security | Codex · GPT-6.3 Astra Extra High | Optional additional defensive review of authorization, secrets, CI and dependency changes. |
 | Release | Codex · GPT-6.2 Sol Medium | Drafts the title, change summary, limitations and rollback notes. The supervisor appends verification evidence. |
 
-Only the assigned writers launch. Even a single-writer job gets a separate QA session and cross-provider review. The supervisor performs Git integration deterministically. A model never chooses arbitrary shell commands for the supervisor to run.
+Only the assigned writers launch. Every job gets separate QA and review. Mixed teams use cross-provider review by default. The supervisor performs Git integration deterministically. A model never chooses arbitrary shell commands for the supervisor to run.
 
 ### Control cost and autonomy
 
@@ -281,7 +281,63 @@ Only the assigned writers launch. Even a single-writer job gets a separate QA se
 | `--security` | Always include the additional defensive review. The lead may also request it. |
 | `--minutes 60` | Set the wait for each outstanding report. Default 45 minutes. A timeout pauses the supervisor and leaves sessions running. |
 
-To change model priority or role instructions across repositories, edit the installed `team.json` or set `HERDTEAM_CONFIG` to the absolute path of a custom copy. A single role can use an explicit model ID, for example `HERDTEAM_MODEL_BACKEND=gpt-6.3-astra herdteam run "Trace and fix the retry bug"`. Use `default` to omit the flag. Use underscores for role names with hyphens. Confirm IDs with `agy models` or the Codex model picker. Model routing is frozen per run.
+To change model priority or role instructions across repositories, edit the installed `team.json` or set `HERDTEAM_CONFIG` to the absolute path of a custom copy. A single role can use an explicit model ID, for example `HERDTEAM_MODEL_BACKEND=gpt-6.3-astra herdteam run "Trace and fix the retry bug"`. Use `default` to omit the flag. Use underscores for role names with hyphens. Confirm IDs with `agy models` or the Codex model picker. A run retains its selected routes across restarts unless you explicitly change them or authorize fallback.
+
+## Provider routing and recovery
+
+Use `--provider codex` or `--provider agy` on `doctor`, `demo`, `run`, `resume`, `restart`, `continue` and `queue SESSION_ID run`. The selected provider handles every role for that run, including repairs. Use `--provider mixed` to restore the saved role map. Without a flag, resume keeps the run’s choice and new requests use session defaults. `--lead` changes the coordinator only.
+
+```sh
+herdteam doctor --provider codex
+herdteam run --provider codex "Add CSV export"
+herdteam providers SESSION_ID --json
+herdteam resume SESSION_ID --provider codex
+herdteam continue SESSION_ID --provider mixed "Add permissions"
+herdteam queue SESSION_ID run --provider agy
+```
+
+In a session use `/resume --provider codex`, `/restart --provider agy`, `/continue --provider mixed TASK` or `/queue --provider codex run`. A choice for one run does not propagate to the rest of the queue. Existing sessions retain their accepted handoffs and original writer identities.
+
+### Team settings
+
+Press **S** from the session list, including when empty, or run `herdteam team`. Use **/team** or `herdteam team SESSION_ID` for session and paused-run choices. Choose a scope, then use ↑ and ↓ to select a role, Enter to edit and Esc to cancel. If switching frontend from AGY to Codex, select a compatible model family or the CLI default. Check QA and review separately. The preview lists which roles still use AGY. Type `save` to confirm.
+
+- Installation changes update the active `team.json` for future sessions. The default location is `~/.local/share/herdr-team/team.json`. The editor detects competing saves, keeps a `.bak` copy and asks before editing an external `HERDTEAM_CONFIG` file. Reset uses the installer’s saved defaults.
+- Session changes apply to future requests. A run override applies to unfinished work and repairs. Existing reports stay bound to their original candidate. Changing a setting never sends an agent prompt.
+- The editor is offline. A listed family is a preference, not a guarantee of availability. Inspect environment overrides before saving. Use `doctor` with the intended provider to check the installation.
+
+### Limits and fallback
+
+| Supervisor | Shell | Effect |
+| --- | --- | --- |
+| `/providers` or `/usage` | `herdteam usage SESSION_ID --json` | Inspect providers, active limits, recorded decisions, queue impact and observed usage. Both queries support JSON. |
+| `/wait agy 1800` | `herdteam wait SESSION_ID agy 1800` | Report 30 minutes remaining across sessions sharing this state directory. Omit seconds for an unknown reset. |
+| `/retry agy` | `herdteam retry SESSION_ID agy` | Clear the shared limit after confirming recovery. Use the exact pool ID for a model-specific limit. |
+| `/fallback frontend codex` | `herdteam fallback SESSION_ID frontend codex` | Approve a Codex transfer only for frontend in this run. Review requires separate authorization. |
+| `/reassign r0-frontend codex` | `herdteam reassign SESSION_ID r0-frontend codex` | Request an isolated replacement of one unfinished attempt. Use the exact job ID from `/agents` or `/providers`. |
+| `/retry r0-frontend` | `herdteam retry SESSION_ID r0-frontend` | Reconcile the job and retry on the current provider after closing the original agent. |
+
+Append `--dry-run` to `fallback` or `reassign` to preview the change. You can use a second terminal during a wait. After a supervisor exits, run `resume` in the original workspace. A stop still requires `restart`. A timer cannot override a pending steering decision.
+
+**Example overnight wait.** AGY reports a reset in 90 minutes. Use `/wait agy 5400` if that signal is missing. A five-hour plan window alone does not establish the remaining time. Independent jobs in the same wave keep running. Integration and later queued tasks wait for verification. Known waits suspend that job’s timer and consume no repairs. At the deadline the scheduler reevaluates eligibility. A still-open interrupted agent needs inspection. With an unknown reset the supervisor rechecks shared state three times with backoff, then asks for help. No agent prompt is used as a quota probe.
+
+**Signals.** On desktop HerdTeam checks structured Core terminal status. In the TUI it checks Herdr agent records. When supplied, explicit quota codes such as `usage_limit_reached` and `quota_exhausted` trigger quota recovery. A generic 429 indicates throttling only. Reported `retry_after` seconds and timezone-aware `reset_at` timestamps or Unix seconds set the deadline. Observations are stored in `limits.json` as Unix time and displayed in local time. Missing values stay unknown. CLI versions and integrations vary. HerdTeam does not poll account endpoints, inspect terminal text or infer quota from silence, a permission prompt or a failed check. When the tab is the only source, report the limit manually.
+
+**Policy.** Default `wait` keeps the intended provider. `ask` and `pause` require operator intervention for a blocked assignment. A provider name authorizes that provider for the role. `model:ID` allows a compatible alternative only for a confirmed independent model pool. Shared limits cover all models by default. Each job gets at most one automatic change. The optional top-level `routing` object in `team.json` supports the following constraints.
+
+```json
+{
+  "routing": {
+    "cross_provider": true,
+    "max_fallbacks": 2,
+    "repositories": {"api": ["codex", "agy"], "web": ["codex"]}
+  }
+}
+```
+
+The example requires cross-provider review and caps automatic transfers per run. The cap counts assignments, not monetary cost. Shared roles must be eligible for every selected repository. Under these example restrictions a cross-provider review covering `web` may have to wait. Without stricter rules, choosing a single provider or authorizing a same-provider reviewer keeps separate tabs, checkouts and mailboxes for writing, QA and review. The draft identifies reduced provider diversity.
+
+**Interrupted work.** Inspect the original tab and mailbox first. Close the earlier agent before handing off. A verified report wins over a pending transfer. An ambiguous submission requires inspection and is never automatically resent. A replacement starts from pinned commits, including completed increments, in a fresh checkout. Uncommitted edits stay in the old checkout for manual recovery and are excluded from the replacement. Late reports from retired attempts cannot pass the gate. Cleanup still checks their worktrees for retained changes.
 
 ### Automatic review
 
@@ -356,7 +412,7 @@ Finish any runs that used the older, single-commit report format before upgradin
 
 A session is a sequence of development requests. Each request creates a run. The first run ID is also the permanent session ID. Each run has an initial round and its own repairs, worktrees, verification reports and drafts.
 
-Open the home screen with `herdteam` in a UTF-8 terminal. Use the arrow keys or J/K to select a session. Enter opens the prompt. Press / to search, F to filter by status, L to toggle the current project, N to start work in the current directory, A to rename, H for history, R to resume, C to continue, W to watch and Q to quit.
+Open the home screen with `herdteam` in a UTF-8 terminal. Use the arrow keys or J/K to select a session. Enter opens the prompt. Press / to search, F to filter by status, L to toggle the current project, S for team settings, N to start work in the current directory, A to rename, H for history, R to resume, C to continue, W to watch and Q to quit.
 
 | Command | Behavior |
 | --- | --- |
@@ -388,6 +444,7 @@ Press **?** on the home screen to see all shortcuts grouped by purpose. Press En
 | `/help` or `?` | Suggested actions and the topic index |
 | `/help inspect` | Progress, checks, assignments and provider prompts |
 | `/help run` | When to resume, continue, pause, stop or restart |
+| `/help capacity` | Inspect providers, change role settings and resolve cooldowns |
 | `/help queue` | Schedule or reorder future tasks |
 | `/help steer` | Review changes to the current task |
 | `/help session` | Rename, get help or leave |

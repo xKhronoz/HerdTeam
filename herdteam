@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -30,6 +31,11 @@ CONFIG = Path(os.getenv("HERDTEAM_CONFIG", HERE / "team.json")).expanduser()
 WRITERS = ("backend", "frontend", "platform", "tests", "docs")
 COMMIT_SKILL = HERE / "skills/incremental-commits/SKILL.md"
 DEFAULT_REPAIRS = 3
+PROVIDERS = ("codex", "agy")
+MODES = ("mixed", *PROVIDERS)
+ROUTING_FIELDS = ("kind", "model", "effort", "fallback")
+REVIEW_WRITER = {"review": "codex", "review-codex": "agy"}
+
 
 
 def repair_limit(value):
@@ -131,15 +137,17 @@ def herdr(*args, timeout=100):
     return json.loads(command("herdr", *args, timeout=timeout))["result"]
 
 
-def model_catalog():
+def model_catalog(providers=PROVIDERS):
     ids = set()
     cache = Path(os.getenv("CODEX_HOME", HOME / ".codex")) / "models_cache.json"
     try:
-        for m in json.loads(cache.read_text())["models"]:
+        for m in json.loads(cache.read_text())["models"] if "codex" in providers else ():
             if m.get("visibility") != "hide":
                 ids.add(m["slug"])
     except (OSError, ValueError, KeyError, TypeError):
         pass
+    if "agy" not in providers:
+        return ids
     try:
         agy = command("agy", "models", timeout=20)
         ids.update(re.findall(r"\bgemini-[a-z0-9.-]+", agy))
@@ -148,19 +156,87 @@ def model_catalog():
     return ids
 
 
+def model_ok(kind, model):
+    return (model == "" or (isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", model)
+                          and not model.startswith("gemini-" if kind == "codex" else ("gpt-", "o3-", "o4-"))))
+
+
+def provider_role(role, provider):
+    """Keep the role's contract and skills. Never pass the old CLI's flags to the new one."""
+    require(provider in PROVIDERS, "Choose codex or agy.")
+    if provider == role["kind"]:
+        return dict(role)
+    spec = dict(role, kind=provider, model="astra" if provider == "codex" else "carbon", selected="")
+    spec.pop("effort", None)
+    spec.pop("choices", None)
+    spec.pop("fallback", None)
+    return spec
+
+
+def validate_policy(spec, policy):
+    if policy.startswith("model:"):
+        model = policy[6:]
+        require(model and model != "default" and model_ok(spec["kind"], model), "Choose a compatible backup model.")
+    else:
+        require(policy in ("wait", "ask", "pause", *PROVIDERS) and policy != spec["kind"],
+                "Use wait, ask, pause, the other provider or model:ID.")
+
+
+def validate_team(config):
+    roles = config.get("roles")
+    require(isinstance(roles, dict) and set((*WRITERS, *REVIEW_WRITER, "lead", "qa", "security", "release")) <= roles.keys()
+            and isinstance(config.get("models"), dict), "Incomplete team configuration.")
+    for key, spec in roles.items():
+        require(isinstance(spec, dict) and spec.get("kind") in PROVIDERS and isinstance(spec.get("model"), str)
+                and isinstance(spec.get("skills"), list) and nonempty(spec.get("mission")), f"Invalid role {key}")
+        family = config["models"].get(spec["model"])
+        require(strings(family) and all(model_ok(spec["kind"], m) for m in family),
+                f"Choose a compatible model family for {key}.")
+        require("effort" not in spec or (spec["kind"] == "codex" and spec["effort"] in
+                ("minimal", "low", "medium", "high", "xhigh")), f"Invalid effort for {key}")
+        require(isinstance(spec.get("fallback", "wait"), str), "Invalid fallback setting")
+        validate_policy(spec, spec.get("fallback", "wait"))
+    rules = config.get("routing", {})
+    require(isinstance(rules, dict) and type(rules.get("cross_provider", False)) is bool
+            and type(rules.get("max_fallbacks", 10)) is int and rules.get("max_fallbacks", 10) >= 0
+            and isinstance(rules.get("repositories", {}), dict)
+            and all(isinstance(v, list) and set(v) <= set(PROVIDERS)
+                    for v in rules.get("repositories", {}).values()), "Invalid routing constraints.")
+
+
 def route(config, ids, lead=None):
     roles = config["roles"]
     if lead:
-        roles["lead"].update(kind=lead, model="carbon" if lead == "agy" else "astra")
+        roles["lead"] = provider_role(roles["lead"], lead)
     for key, r in roles.items():
-        require(r["kind"] in {"codex", "agy"}, f"Invalid CLI in {key}")
+        require(r["kind"] in PROVIDERS, f"Invalid CLI in {key}")
         if r["kind"] == "agy":
             r.pop("effort", None)
         override = os.getenv("HERDTEAM_MODEL_" + key.upper().replace("-", "_"))
         model = override or next((m for m in config["models"][r["model"]] if m in ids), "")
-        require(not model or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", model), "Invalid model slug")
+        require(model_ok(r["kind"], model), f"Invalid model slug for {key} ({r['kind']})")
         r["selected"] = "" if model == "default" else model
     return roles
+
+
+def routed(roles, mode):
+    require(mode in MODES, "Choose mixed, codex or agy.")
+    if mode == "mixed":
+        return {k: dict(v) for k, v in roles.items()}
+    return {k: dict(provider_role(v, mode), fallback="wait") for k, v in roles.items()}
+
+
+def selected_providers(roles):
+    return tuple(p for p in PROVIDERS if any(r["kind"] == p for r in roles.values()))
+
+
+def provider_summary(roles):
+    for p in selected_providers(roles):
+        print(p, " · ".join(f"{k} ({v.get('selected') or 'CLI default'})" for k, v in roles.items()
+                            if v["kind"] == p))
+    if any(roles[k]["kind"] == writer for k, writer in REVIEW_WRITER.items()
+           if any(roles[r]["kind"] == writer for r in WRITERS)):
+        print("Same-provider review · separate agents")
 
 
 def cli_options(cli):
@@ -170,10 +246,12 @@ def cli_options(cli):
     return set(re.findall(r"--[a-z][a-z0-9-]*", help_result.stdout)) if help_result.returncode == 0 else set()
 
 
-def check_auto_support():
+def check_auto_support(providers=PROVIDERS):
     """Check the installed CLIs before creating any repositories or worktrees."""
     for cli, options in (("codex", ("--approve-for-me", "--config")),
                          ("agy", ("--mode", "--settings", "--sandbox"))):
+        if cli not in providers:
+            continue
         require(cli_options(cli).issuperset(options),
                 f"Cannot confirm automatic mode support in {cli}. Update {cli}, use 'demo --no-auto' "
                 "or omit '--auto' from 'run'.")
@@ -236,10 +314,11 @@ def show_roles(roles):
               f"{', '.join(Path(p).parent.name for p in skills(r))}")
 
 
-def doctor(lead=None):
+def doctor(lead=None, provider='mixed'):
+    providers = PROVIDERS if provider == 'mixed' else (provider,)
     optional = {"herdr-app": "desktop", core_cli(): "desktop", "herdr": "TUI",
                 "gh": "GitHub", "glab": "GitLab"}
-    for binary in ("codex", "agy", "git", *optional):
+    for binary in (*providers, "git", *optional):
         if shutil.which(binary):
             version = command(binary, "--version").splitlines()
             print(f"{binary:10} {version[0] if version else 'installed'}")
@@ -255,7 +334,7 @@ def doctor(lead=None):
             for line in command("herdr", "integration", "status").splitlines():
                 if line.startswith(("codex:", "antigravity-cli:")):
                     print(line.split(" (/")[0])
-    show_roles(route(read(CONFIG), model_catalog(), lead))
+    show_roles(routed(route(read(CONFIG), model_catalog(providers), lead), provider))
 
 
 def nonempty(s):
@@ -562,6 +641,226 @@ def repair_feedback(failed, history, repositories=()):
     return feedback
 
 
+def quota_signal(record, spec, now):
+    """Accept only typed runtime fields. Never scan the terminal, agent prose or mailbox for limits."""
+    if not isinstance(record, dict):
+        return None
+    status = record.get("status")
+    entries = [record, status, record.get("error")]
+    details = record.get("records")
+    if isinstance(details, dict):
+        entries.extend(details.values())
+    elif isinstance(details, list):
+        entries.extend(details)
+    if blocked_reason(record) in {"permission", "sign-in", "workspace trust", "approval", "question"}:
+        return None
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code") or item.get("reason") or item.get("type") or "").lower()
+        if code in ("quota_exhausted", "usage_limit_reached", "quota_exceeded", "usage_limit_exceeded"):
+            kind = "quota"
+        elif code in ("429", "rate_limit_exceeded", "rate_limited", "throttled"):
+            kind = "throttle"
+        else:
+            continue
+        reset = item.get("reset_at")
+        if isinstance(reset, str):
+            try:
+                dt = datetime.fromisoformat(reset.replace("Z", "+00:00"))
+                reset = dt.timestamp() if dt.tzinfo else None
+            except (OverflowError, ValueError, OSError):
+                reset = None
+        if type(reset) not in (float, int) or not now < reset < 253402300799:
+            reset = None
+        retry = item.get("retry_after")
+        if type(retry) in (float, int) and 0 < retry < 253402300799 - now:
+            reset = max(reset or 0, now + retry)
+        model = spec.get("selected") if item.get("scope") == "model" and item.get("independent_pool") is True else ""
+        result = dict(kind=kind, reset=reset, model=model or "", source="Herdr", observed=now)
+        remaining = item.get("remaining")
+        if type(remaining) in (float, int) and 0 <= remaining < 10**18 and item.get("units") in (
+                "tokens", "requests", "percent", "credits"):
+            result.update(remaining=remaining, units=item["units"])
+        return result
+    return None
+
+
+def quotas():
+    path = STATE / "limits.json"
+    return read(path) if path.exists() else {}
+
+
+@contextlib.contextmanager
+def quota_transaction():
+    # Shared by sessions using this state directory. One clock and retry schedule per pool.
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = STATE / "limits.lock"
+    require(not lock.is_symlink(), "Invalid provider lock")
+    with lock.open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        records = quotas()
+        before = dict(records)
+        yield records
+        if records != before:
+            save(STATE / "limits.json", records)
+
+
+def record_limit(provider, signal):
+    pool = provider + ("/" + signal["model"] if signal["model"] else "")
+    with quota_transaction() as records:
+        old = records.get(pool)
+        now = signal["observed"]
+        if old and old["source"] == "operator" and signal["source"] != "operator" and active_limit(old, now):
+            return
+        if old and active_limit(old, now) and signal["source"] != "operator":
+            if old["kind"] == "quota" and signal["kind"] == "throttle":
+                return
+            if old["kind"] == signal["kind"] and (old.get("reset") or 0) >= (signal["reset"] or 0):
+                return
+        records[pool] = dict(signal, provider=provider, pool=pool, checks=0,
+                             next_check=signal["reset"] or now + 30)
+
+
+def active_limit(entry, now):
+    return entry["reset"] is None or entry["reset"] > now
+
+
+def quota_for(spec):
+    records = quotas()
+    provider = spec["kind"]
+    for key in (provider, provider + "/" + spec.get("selected", "")):
+        entry = records.get(key)
+        if entry and active_limit(entry, time.time()):
+            return entry
+    return None
+
+
+def recheck_limit(limit):
+    """Only one supervisor advances the shared backoff. Never probe capacity with a prompt."""
+    with quota_transaction() as records:
+        entry = records.get(limit["pool"])
+        if entry != limit or entry["reset"] or not entry["next_check"] or time.time() < entry["next_check"]:
+            return
+        checks = entry["checks"] + 1
+        delay = 30 * 2 ** checks + secrets.randbelow(10)
+        records[entry["pool"]] = dict(entry, checks=checks, next_check=time.time() + delay if checks < 3 else None)
+
+
+def when(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z") if epoch else "unknown"
+
+
+def job_spec(team, job):
+    return job.get("route") or team.roles[job["role"]]
+
+
+def provider_status(team, as_json=False):
+    s = team.s
+    controls_data = read_controls(team)
+    rows = {}
+    for role, spec in team.roles.items():
+        rows[role] = dict(provider=spec["kind"], model=spec.get("selected") or "default",
+                          preferred=s.get("baseline", team.roles)[role]["kind"],
+                          fallback=controls_data.get("policies", {}).get(s["id"], {}).get(role, spec.get("fallback", "wait")))
+    jobs = {k: dict(provider=job_spec(team, v)["kind"], attempt=v.get("attempt", 1), phase=v["phase"],
+                    model=job_spec(team, v).get("selected") or "default") for k, v in s["jobs"].items()}
+    limits = {pool: dict(v, active=active_limit(v, time.time()), remaining=v.get("remaining"), units=v.get("units"))
+              for pool, v in quotas().items()}
+    result = dict(run=s["id"], mode=s.get("mode", "mixed"), roles=rows, jobs=jobs, limits=limits,
+                  waiting=s.get("waiting", {}), queued=len(pending(controls_data)), history=s.get("routing_history", []),
+                  decisions=[e for e in controls_data.get("provider_events", []) if e["run"] == s["id"]])
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    print(f"Providers · {result['mode']} · {result['queued']} queued")
+    for p in PROVIDERS:
+        if p not in limits:
+            print(f"{p} · no provider-wide limit reported · remaining unknown · reset unknown")
+    for pool, v in limits.items():
+        print(f"{pool} · {v['kind'] if v['active'] else 'expired'} · {v['source']} {when(v['observed'])}"
+              f" · remaining {v['remaining'] if v['remaining'] is not None else 'unknown'} {v['units'] or ''}"
+              f" · reset {when(v['reset'])} · next check {when(v['next_check']) if v['active'] else 'none'}")
+    for name, row in rows.items():
+        original = f" (default {row['preferred']})" if row["preferred"] != row["provider"] else ""
+        print(f"{name:15} {row['provider']}{original}  {row['model']}  · {row['fallback']}")
+    for key, job in jobs.items():
+        if job["provider"] != rows[s["jobs"][key]["role"]]["provider"]:
+            print(f"{key} · actual {job['provider']} · attempt {job['attempt']}")
+    for key, why in result["waiting"].items():
+        print(f"{key} · {why}")
+    if result["waiting"]:
+        print("Dependent work and queued tasks wait for verification. Use /retry or /reassign after inspection.")
+
+
+def record_routing(s, action, **values):
+    s.setdefault("routing_history", []).append(dict(at=time.time(), action=action, **values))
+
+
+def provider_control(team, action, args):
+    rid = team.s["id"]
+    preview = "--dry-run" in args
+    if preview:
+        require(action in ("fallback", "reassign"), "Preview fallback or reassign.")
+        args = [arg for arg in args if arg != "--dry-run"]
+    with controls(rid, rid) as (session, data):
+        s = session.latest.s
+        require(not s.get("cleaned") and not s.get("cleanup_started"), "Session has been cleaned.")
+        require(args, f"See /help {action}.")
+        key = args[0]
+        if action == "wait":
+            require(key in PROVIDERS and len(args) <= 2, "Use /wait agy [SECONDS].")
+            seconds = int(args[1]) if len(args) == 2 else None
+            require(seconds is None or 0 < seconds <= 31536000, "Use a positive number of seconds up to one year.")
+            now = time.time()
+            record_limit(key, dict(kind="quota", source="operator", model="", observed=now,
+                                   reset=now + seconds if seconds else None))
+            print(f"Shared {key} cooldown saved. Applies to all local sessions using this state directory.")
+        elif action == "retry" and key in quotas():
+            require(len(args) == 1, "Use /retry PROVIDER or /retry JOB.")
+            with quota_transaction() as records:
+                records.pop(key, None)
+            print(f"Cleared {key} cooldown. Existing attempts will be reconciled.")
+        elif action == "fallback":
+            require(len(args) == 2 and key in team.roles, "Use /fallback ROLE wait|ask|pause|codex|agy|model:ID.")
+            require(not s.get("candidate"), "Choose settings for the next run with /team.")
+            spec = team.roles[key]
+            validate_policy(spec, args[1])
+            require(s.get("mode", "mixed") == "mixed" or args[1] not in PROVIDERS,
+                    "Choose mixed routing before enabling another provider.")
+            print(f"{key} · {spec['kind']} → {args[1]} · this run only · {display_text(s['repo'])}")
+            if key in REVIEW_WRITER and args[1] == REVIEW_WRITER[key]:
+                print("Same-provider review · separate agents")
+            if preview:
+                return
+            data.setdefault("policies", {}).setdefault(rid, {})[key] = args[1]
+        else:
+            require(not s.get("candidate"), "Run already completed.")
+            job = s["jobs"].get(key)
+            role = job["role"] if job else s.get("pending_roles", {}).get(key)
+            require(role and (not job or "reply" not in job), "Choose an unfinished job from /providers or /agents.")
+            target = job_spec(team, job)["kind"] if job else team.roles[role]["kind"]
+            if action == "reassign":
+                require(len(args) == 2 and args[1] in PROVIDERS, "Use /reassign JOB codex|agy.")
+                target = args[1]
+            else:
+                require(len(args) == 1, "Use /retry JOB.")
+            require(s.get("mode", "mixed") in ("mixed", target), "Change the whole-run provider first.")
+            if preview:
+                spec = provider_role(team.roles[role], target)
+                old = job_spec(team, job) if job else team.roles[role]
+                print(f"{key} · {old['kind']} → {target} · {spec.get('selected') or 'CLI default'}")
+                if job:
+                    print(f"Scope {job.get('repo') or s['repo']} · {job['sha']} · evidence {job['result']}")
+                if REVIEW_WRITER.get(role) == target:
+                    print("Same-provider review · separate agents")
+                return
+            data.setdefault("transfers", {}).setdefault(rid, {})[key] = dict(
+                target=target, attempt=job.get("attempt", 1) if job else 0, revision=s.get("revision", 0))
+            print(f"{key} · requested {target}. Check /providers. Resume if paused.")
+        data.setdefault("provider_events", []).append(dict(run=rid, at=time.time(), action=action, args=args))
+
+
 def blocked_reason(record):
     """Use structured state, never terminal text, arguments or command output."""
     status = record.get("status") or {}
@@ -699,6 +998,9 @@ class Dashboard:
             badge, tone = "CLEANUP", "1;33"
         elif exhausted:
             badge, tone = "REPAIR LIMIT", "1;31"
+        elif s.get("waiting"):
+            badge, tone = ("NEEDS OPERATOR" if any("needs operator" in v for v in s["waiting"].values())
+                           else "COOLDOWN"), "1;33"
         elif self.alerts:
             badge, tone = "ATTENTION", "1;33"
         elif paused:
@@ -715,6 +1017,11 @@ class Dashboard:
             add(s["id"] + "  " + badge, tone)
         approvals = "auto review" if s.get("auto") else "standard prompts"
         gates = "stage approvals" if s["manual"] else "continuous"
+        if s.get("waiting"):
+            key, why = next(iter(s["waiting"].items()))
+            add(f"{key} · {why}", "33")
+        if s.get("same_provider"):
+            add("Same-provider review · separate agents", "33")
         if not compact:
             add(f"{s['branch']}   ·   {team.runtime.upper()}   ·   {approvals}   ·   {gates}", "2")
             add()
@@ -803,7 +1110,7 @@ class Dashboard:
         add("".join(name.ljust(n) for name, n in fields) + ("Details" if remaining >= 7 else ""), "2")
         rows = []
         for job in current:
-            spec = team.roles[job["role"]]
+            spec = job_spec(team, job)
             label, color = self.verdict(job)
             data = {"Agent": job["role"], "Provider": "Codex" if spec["kind"] == "codex" else "Antigravity",
                     "Model": spec.get("selected") or "default", "Pane": job.get("pane", "—"), "Status": label}
@@ -903,6 +1210,7 @@ class Team:
         else:
             self.sources = {None: self.repo}
         self.roles = self.s["roles"]
+        self.checked = set(self.s.get("checked", selected_providers(self.roles)))
         # Older runs produced pr.md. Keep the original target even if origin changes on resume.
         gitlab = self.s["request"].get("forge") == "gitlab"
         self.draft = self.root / ("mr.md" if gitlab else "pr.md")
@@ -981,7 +1289,7 @@ class Team:
             self.verify_tree(path, name)
         return tree
 
-    def dispatch(self, key, role, sha, context):
+    def dispatch(self, key, role, sha, context, spec=None):
         # A checkpoint prevents a resumed run from submitting a prompt twice.
         check_controls(self)
         jobs = self.s["jobs"]
@@ -994,17 +1302,26 @@ class Team:
                 self.submit(job)
             elif self.runtime == "gui" and job["phase"] in {"prepared", "continuing"}:
                 self.submit(job)
+            elif job["phase"] == "prepared":
+                raise Stop(f"Unconfirmed startup for {job['name']}. Inspect the original tab before retrying.")
             elif job["phase"] in {"starting", "continuing"}:
                 self.ready(job)
                 self.submit(job)
             return
         self.s["stage"] = job_stage(role)
-        spec = self.roles[role]
+        spec = spec or self.roles[role]
+        past = self.s.get("retired", {}).get(key, [])
+        previous = past[-1] if past else {}
+        attempt = len(past) + 1
         # Completed rounds need no live tabs. Give a resumed repair its own candidate
         # checkout and lead, even if the original terminal has closed or been reused.
-        reuse_lead = role == "lead" and not (self.resuming and context.get("failure"))
+        reuse_lead = (role == "lead" and not past and not (self.resuming and context.get("failure"))
+                      and not self.s.get("retired")
+                      and self.s.get("lead_provider", spec["kind"]) == spec["kind"])
         stem = "lead" if reuse_lead else key
-        start = self.s["base"] if reuse_lead else sha
+        if past:
+            stem = f"a{attempt}-{key}"
+        start = previous.get("commit") or (self.s["base"] if reuse_lead else sha)
         if self.repositories:
             self.s["preparing_job"] = dict(key=key, role=role, tree=str(self.root / stem), repo=target)
             self.checkpoint()
@@ -1030,6 +1347,9 @@ class Team:
                      request=self.s["request"], skills=role_skills(spec, box / key), context=context,
                      result_path=str(result), expected_shape={"sha": sha, "status": "OK",
                                                                "summary": "factual summary", **schema})
+        if previous.get("increments"):
+            brief["completed"] = [dict(sha=i["sha"], subject=i["subject"]) for i in previous["increments"]]
+            brief["expected_shape"]["sha"] = start
         if role in WRITERS:
             brief["commit_skill"] = COMMIT_SKILL.read_text()
         if self.s.get("steering_id"):
@@ -1049,6 +1369,11 @@ class Team:
         name = f"ht-{self.s['id']}-{stem}"
         job = dict(role=role, name=name, tree=str(tree), sha=sha, start=start, result=str(result),
                    phase="prepared", brief=str(brief_path))
+        job.update(attempt=attempt, route={k: spec[k] for k in ("kind", "model", "selected", "effort") if k in spec})
+        if previous.get("increments"):
+            job.update(commit=start, increments=[dict(i) for i in previous["increments"]])
+        if role == "lead":
+            self.s["lead_provider"] = spec["kind"]
         if self.runtime == "gui" and reuse_lead and self.s.get("lead_pane"):
             address = self.s["lead_pane"]
             job.update(pane=address, tab=self.s["lead_tab"], name=self.s["gui_tabs"][address])
@@ -1073,8 +1398,10 @@ class Team:
             self.checkpoint()
             try:
                 arguments = flags(spec, box, tree=tree, auto=self.s.get("auto") is True)
-                herdr("agent", "start", name, "--kind", spec["kind"], "--pane", job["pane"],
-                      "--timeout", "90000", "--", *arguments)
+                started = herdr("agent", "start", name, "--kind", spec["kind"], "--pane", job["pane"],
+                                "--timeout", "90000", "--", *arguments)
+                if isinstance(started, dict) and self.observe_limit(job, started.get("agent", started)):
+                    return
             except Stop as e:
                 if "agent_not_ready" not in str(e):
                     raise
@@ -1102,7 +1429,9 @@ class Team:
             if job["role"] == "lead":
                 self.s["lead_pane"] = job["pane"]
             self.claim_prompt(job)
-            herdr("agent", "prompt", job["name"], self.prompt(job))
+            sent = herdr("agent", "prompt", job["name"], self.prompt(job))
+            if isinstance(sent, dict):
+                self.observe_limit(job, sent.get("agent", sent))
         job["phase"] = "sent"
         self.checkpoint()
 
@@ -1115,7 +1444,7 @@ class Team:
                     f"Check delivery in {job['name']} before resuming. The task was not resent.")
             return
 
-        spec = self.roles[job["role"]]
+        spec = job_spec(self, job)
         tree = Path(job["tree"])
         box = Path(job["brief"]).parent
         require(tree.parent == self.root, "Unexpected launch directory")
@@ -1161,7 +1490,8 @@ class Team:
                     f"Check {job['name']} before resuming.")
             record = gui_terminal(address, self.s["workspace"], job["tab"], job["tree"])
             state = (record.get("status") or {}).get("state")
-        reason = blocked_reason(record)
+        signal = self.observe_limit(job, record)
+        reason = signal["kind"] if signal else blocked_reason(record)
         require(not reason, self.attention(job, reason))
         require(state in {None, "idle", "done"}, f"Check {job['name']} for an unfinished turn before resuming.")
         # A recovered terminal may have the same id but contain a plain shell.
@@ -1177,11 +1507,13 @@ class Team:
             return
         result = herdr("agent", "wait", job["name"], "--until", "idle", "--until", "done",
                        "--until", "blocked", "--timeout", "120000", timeout=130)
-        reason = blocked_reason(result.get("agent", result))
+        record = result.get("agent", result)
+        signal = self.observe_limit(job, record)
+        reason = signal["kind"] if signal else blocked_reason(record)
         require(not reason, self.attention(job, reason))
 
     def attention(self, job, reason):
-        provider = self.roles[job["role"]]["kind"]
+        provider = job_spec(self, job)["kind"]
         return f"{job['name']} ({provider}, {job.get('pane', '-')}) blocked on {reason}. Check that tab."
 
     def diagnostics(self):
@@ -1193,22 +1525,231 @@ class Team:
                 if path.exists() and read(path).get("status") == "BLOCKED":
                     yield f"{job['name']} reported BLOCKED. See {path}"
                     continue
-                if self.runtime == "gui":
-                    record = gui_terminal(job["pane"], self.s["workspace"], job["tab"], job["tree"])
-                else:
-                    result = herdr("agent", "get", job["name"], timeout=3)
-                    record = result.get("agent", result)
-                reason = blocked_reason(record)
+                record = self.agent_record(job)
+                signal = quota_signal(record, job_spec(self, job), time.time())
+                reason = signal["kind"] if signal else blocked_reason(record)
                 if reason:
                     yield self.attention(job, reason)
             except (Stop, OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError):
                 yield f"{job['name']} · live status unavailable. Check the agent tab."
 
+    def observe_limit(self, job, record):
+        spec = job_spec(self, job)
+        signal = quota_signal(record, spec, time.time())
+        if signal and not job.get("cooldown"):
+            record_limit(spec["kind"], signal)
+            job["cooldown"] = True
+            self.checkpoint()
+        return signal
+
+    def agent_record(self, job):
+        if self.runtime == "gui":
+            return gui_terminal(job["pane"], self.s["workspace"], job["tab"], job["tree"])
+        result = herdr("agent", "get", job["name"], timeout=3)
+        return result.get("agent", result)
+
+    def released(self, job):
+        """A missing response or an idle prompt is not proof of a closed terminal."""
+        if job["phase"] == "prepared" and "pane" not in job:
+            return self.runtime == "gui"
+        if "pane" not in job:
+            return False
+        if self.runtime == "gui":
+            terms = core("ls")["terminals"]
+            return all(t["address"] != job["pane"] and t.get("cwd") != job["tree"] for t in terms)
+        listing = herdr("agent", "list", timeout=5)
+        rows = listing.get("agents") if isinstance(listing, dict) else listing
+        return isinstance(rows, list) and all(isinstance(a, dict) and a.get("name")
+                                              and a["name"] != job["name"] for a in rows)
+
+    def authorize(self, role, spec, context):
+        rules = self.s.get("routing", {})
+        target = context.get("assignment", {}).get("repo")
+        for name in ([target] if target else self.sources):
+            allowed = rules.get("repositories", {}).get(name or self.repo.name, PROVIDERS)
+            require(spec["kind"] in allowed, f"{role} · {spec['kind']} denied for {name or self.repo.name}")
+        if REVIEW_WRITER.get(role) == spec["kind"]:
+            require(not rules.get("cross_provider"), f"{role} requires a different provider. Inspect /providers.")
+
+    def choose_route(self, key, role, context, data):
+        s = self.s
+        job = s["jobs"].get(key)
+        preferred = self.roles[role]
+        actual = job_spec(self, job) if job else preferred
+        transfer = data.get("transfers", {}).get(s["id"], {}).get(key)
+        if transfer and (transfer["attempt"] != (job.get("attempt", 1) if job else 0)
+                         or transfer["revision"] != s.get("revision", 0)):
+            transfer = None
+        policy = data.get("policies", {}).get(s["id"], {}).get(role, preferred.get("fallback", "wait"))
+        mode = s.get("mode", "mixed")
+        reason = None
+        spec = actual
+        if transfer:
+            spec = provider_role(preferred, transfer["target"])
+            reason = "operator transfer"
+        elif job and (mode != "mixed" and mode != actual["kind"] or job.get("reroute")):
+            spec = preferred
+            reason = "operator selection"
+        limit = quota_for(spec)
+        if limit and not reason and limit["kind"] == "quota" and mode == "mixed":
+            if policy in PROVIDERS or policy.startswith("model:"):
+                tried = s.get("fallbacks", {}).get(key, [])
+                budget = s.get("routing", {}).get("max_fallbacks", 10)
+                used = sum(len(items) for items in s.get("fallbacks", {}).values())
+                alt = provider_role(preferred, policy) if policy in PROVIDERS else dict(preferred, selected=policy[6:])
+                if (used < budget and not tried and not quota_for(alt)
+                        and (policy in PROVIDERS or limit["model"])
+                        and (alt["kind"], alt.get("selected")) != (actual["kind"], actual.get("selected"))):
+                    self.authorize(role, alt, context)
+                    reason, spec, limit = "approved fallback", alt, None
+        if limit:
+            recheck_limit(limit)
+            detail = (f"{limit['pool']} {limit['kind']} · reset {when(limit['reset'])}"
+                      f" · next check {when(limit['next_check'])}")
+            if policy in ("pause", "ask") or not limit["next_check"]:
+                detail += " · needs operator"
+            return None, detail
+        if job and job.get("cooldown") and not reason:
+            if job["phase"] == "starting":
+                job.pop("cooldown")
+            else:
+                reason = "cooldown recovery"
+        self.authorize(role, spec, context)
+        if reason and job:
+            if job["phase"] == "submitting":
+                return None, f"needs operator · unconfirmed delivery to {job['name']}. Inspect its mailbox."
+            if not self.released(job):
+                return None, f"needs operator · inspect and close {job['name']} before transfer"
+            path = Path(job["result"])
+            if path.exists() and read(path).get("status") != "BLOCKED":
+                return actual, None
+        if not job or reason:
+            if spec["kind"] not in self.checked or not shutil.which(spec["kind"]):
+                check_runtime(self.runtime, s.get("auto"), (spec["kind"],))
+                self.checked.add(spec["kind"])
+            if reason:
+                check_controls(self)
+                record_routing(s, reason, job=key, previous=actual["kind"], provider=spec["kind"],
+                               model=spec.get("selected"), attempt=len(s.get("retired", {}).get(key, [])) + 1)
+                if reason == "approved fallback":
+                    s.setdefault("fallbacks", {}).setdefault(key, []).append(
+                        dict(kind=spec["kind"], model=spec.get("selected")))
+                if job:
+                    s.setdefault("retired", {}).setdefault(key, []).append(s["jobs"].pop(key))
+                    if role == "lead":
+                        s.pop("lead_pane", None)
+                        s.pop("lead_tab", None)
+                self.note(f"{key} · {reason} · {actual['kind']} → {spec['kind']} · {spec.get('selected') or 'default'}")
+            if REVIEW_WRITER.get(role) == spec["kind"]:
+                s["same_provider"] = True
+                record_routing(s, "same-provider review", job=key, provider=spec["kind"],
+                               authorization=reason or (mode if mode != "mixed" else "team settings"))
+                self.note("Same-provider review · separate agents")
+        return spec, None
+
+    def wave(self, tasks):
+        """Fill free slots, collect ready jobs out of order, and integrate only after the barrier."""
+        s = self.s
+        remaining = {k: (r, sha, ctx) for k, r, sha, ctx in tasks}
+        replies, deadlines, polls = {}, {}, {}
+        while remaining:
+            check_controls(self)
+            data = read_controls(self)
+            waiting = {}
+            progress = False
+            running_jobs = sum(k in s["jobs"] and "reply" not in s["jobs"][k]
+                               and k not in s.get("waiting", {}) for k in remaining)
+            for key, (role, sha, context) in list(remaining.items()):
+                job = s["jobs"].get(key)
+                if job:
+                    target = context.get("assignment", {}).get("repo")
+                    require(job["sha"] == revision(sha, target) and job.get("repo") == target
+                            and job["role"] == role, f"Changed input for {key}")
+                    path = Path(job["result"])
+                    if "reply" in job or (path.exists() and read(path).get("status") != "BLOCKED"):
+                        reply = self.collect_one(key, context.get("assignment"))
+                        if reply is not None:
+                            replies[key] = reply
+                            del remaining[key]
+                        deadlines.pop(key, None)
+                        progress = True
+                        continue
+                    if job.get("pane") and job["phase"] == "sent" and not path.exists() and time.monotonic() >= polls.get(key, 0):
+                        polls[key] = time.monotonic() + 10
+                        try:
+                            record = self.agent_record(job)
+                        except (Stop, OSError, KeyError, ValueError, subprocess.TimeoutExpired):
+                            record = {}
+                        signal = self.observe_limit(job, record)
+                        if blocked_reason(record) and not signal:
+                            self.note(self.attention(job, blocked_reason(record)))
+                            s["agent_blocked"] = True
+                            self.checkpoint()
+                if (not job or key in s.get("waiting", {})) and running_jobs >= s["parallel"]:
+                    if key in s.get("waiting", {}):
+                        waiting[key] = s["waiting"][key]
+                    continue
+                try:
+                    spec, why = self.choose_route(key, role, context, data)
+                except Stop as error:
+                    why = "needs operator · " + str(error)
+                if why:
+                    waiting[key] = why
+                    if job and key not in s.get("waiting", {}):
+                        running_jobs -= 1
+                    if key in deadlines:
+                        job["remaining_seconds"] = max(0, deadlines.pop(key) - time.monotonic())
+                    continue
+                if not job or key in s.get("waiting", {}):
+                    running_jobs += 1
+                needs_start = key not in s["jobs"]
+                if needs_start or job["phase"] in ("starting", "continuing", "held", "prepared"):
+                    self.dispatch(key, role, sha, context, spec)
+                    job = s["jobs"][key]
+                    progress = True
+                if Path(job["result"]).exists() and read(Path(job["result"])).get("status") == "BLOCKED":
+                    self.collect_one(key, context.get("assignment"))
+                if job["phase"] == "starting" and job.get("cooldown"):
+                    continue
+                if job["phase"] != "sent":
+                    self.collect_one(key, context.get("assignment"))
+                if key not in deadlines:
+                    deadlines[key] = time.monotonic() + job.pop("remaining_seconds", 60 * s["minutes"])
+                    self.note(f"  Waiting for {job['name']}. Handle any questions in its tab.")
+                if time.monotonic() >= deadlines[key]:
+                    raise Stop(f"No report yet from {job['name']}. Check its tab. The task was not resent.")
+            if waiting != s.get("waiting", {}):
+                s["waiting"] = waiting
+                s["pending_roles"] = {k: remaining[k][0] for k in waiting}
+                self.checkpoint()
+                for key, why in waiting.items():
+                    self.note(f"{key} · {why}")
+            if progress:
+                continue
+            if len(waiting) == len(remaining) and all("needs operator" in v for v in waiting.values()):
+                raise Stop(" · ".join(waiting.values()))
+            self.waiting = True
+            if self.ui:
+                self.ui.alerts = list(waiting.values())
+                self.ui.refresh()
+            if self.ui and sys.stdin.isatty():
+                if select.select([sys.stdin], [], [], 2)[0]:
+                    start = time.monotonic()
+                    inspect_waiting(self)
+                    elapsed = time.monotonic() - start
+                    deadlines = {k: d + elapsed for k, d in deadlines.items()}
+            else:
+                time.sleep(2)
+        self.waiting = False
+        if self.ui:
+            self.ui.alerts = []
+        return replies
+
+
     def collect(self, key, assignment=None):
-        while True:
-            reply = self.collect_one(key, assignment)
-            if reply is not None:
-                return reply
+        job = self.s["jobs"][key]
+        sha = {job["repo"]: job["sha"]} if job.get("repo") else job["sha"]
+        return self.wave([(key, job["role"], sha, {"assignment": assignment or {}})])[key]
 
     def collect_one(self, key, assignment):
         job = self.s["jobs"][key]
@@ -1223,38 +1764,11 @@ class Team:
             self.remember_gui_tab(job, *matches[0])
             job["phase"] = "sent"
             self.checkpoint()
+            if not path.exists():
+                return None
         if job["phase"] != "sent" and not path.exists():
             raise Stop(f"Unconfirmed delivery to {job['name']}. Inspect that tab. If absent there, paste this once:\n{self.prompt(job)}")
-        limit = time.monotonic() + 60 * self.s["minutes"]
-        self.waiting = True
-        self.note(f"  Waiting for {job['name']}. Handle any questions in its tab.")
-        next_check, previous = 0, set()
-        while not path.exists():
-            check_controls(self)
-            if time.monotonic() >= limit:
-                raise Stop(f"No report yet from {job['name']}. Check its tab. The task was not resent.")
-            if time.monotonic() >= next_check:
-                alerts = set(self.diagnostics())
-                blocked = any("blocked" in alert.casefold() for alert in alerts)
-                if blocked != self.s.get("agent_blocked", False):
-                    self.s["agent_blocked"] = blocked
-                    self.checkpoint()
-                if self.ui:
-                    self.ui.alerts = sorted(alerts)
-                else:
-                    for alert in sorted(alerts - previous):
-                        print("  " + alert, flush=True)
-                previous, next_check = alerts, time.monotonic() + 10
-            if self.ui:
-                self.ui.refresh()
-            if self.ui and sys.stdin.isatty():
-                if select.select([sys.stdin], [], [], 2)[0]:
-                    start_inspection = time.monotonic()
-                    inspect_waiting(self)
-                    limit += time.monotonic() - start_inspection
-                    next_check = 0
-            else:
-                time.sleep(2)
+        require(path.exists(), "Missing agent handoff")
         self.waiting = False
         check_controls(self)
         self.s.pop("agent_blocked", None)
@@ -1333,7 +1847,8 @@ class Team:
         save(request, brief)
         job.update(brief=str(request), result=str(result), phase="continuing")
         self.checkpoint()
-        self.submit(job)
+        # Re-enter the scheduler before sending another increment. Controls and
+        # shared limits can change while validating the previous commit.
 
     def integrate(self, key, job, base, head):
         check_controls(self)
@@ -1461,8 +1976,8 @@ class Team:
             if failed and key not in s["jobs"]:
                 clean(self.tree, head)
                 self.note(f"Starting repair {attempt} of {s['repairs']}")
-            self.dispatch(key, "lead", head, dict(available_writers=instructions, original=original, failure=failed))
-            plan = self.collect(key)
+            plan = self.wave([(key, "lead", head, dict(available_writers=instructions, original=original,
+                                                      failure=failed))])[key]
             if original is None:
                 original = plan
             else:
@@ -1484,21 +1999,16 @@ class Team:
                 for a in wave:
                     suffix = f"-{list(self.sources).index(a['repo'])+1}" if self.repositories else ""
                     jobs.append((f"{prefix}-{a['role']}{suffix}", a))
-                for i in range(0, len(jobs), s["parallel"]):
-                    batch = jobs[i:i+s["parallel"]]
-                    for tag, job in batch:
-                        writers.add(self.roles[job["role"]]["kind"])
-                        self.dispatch(tag, job["role"], base, dict(plan=plan, assignment=job, feedback=failed))
-                    for tag, job in batch:
-                        self.collect(tag, job)
+                self.wave([(tag, job["role"], base, dict(plan=plan, assignment=job, feedback=failed))
+                           for tag, job in jobs])
+                writers.update(job_spec(self, s["jobs"][tag])["kind"] for tag, _ in jobs)
                 for tag, job in jobs:
                     head = self.integrate(tag, job, base, head)
             qa_key = prefix + "-qa"
             if qa_key not in s["jobs"]:
                 clean(self.tree, head)
             self.gate(prefix + " QA")
-            self.dispatch(qa_key, "qa", head, dict(plan=plan))
-            qa = self.collect(qa_key)
+            qa = self.wave([(qa_key, "qa", head, dict(plan=plan))])[qa_key]
             failed = None
             reviews = {}
             if qa["status"] == "FAIL":
@@ -1512,12 +2022,9 @@ class Team:
                     reviewers.append("review-codex")
                 if security:
                     reviewers.append("security")
-                for i in range(0, len(reviewers), s["parallel"]):
-                    batch = reviewers[i:i+s["parallel"]]
-                    for role in batch:
-                        self.dispatch(f"{prefix}-{role}", role, head, dict(plan=plan, qa=qa))
-                    for role in batch:
-                        reviews[role] = self.collect(f"{prefix}-{role}")
+                reports = self.wave([(f"{prefix}-{role}", role, head, dict(plan=plan, qa=qa))
+                                     for role in reviewers])
+                reviews = {role: reports[f"{prefix}-{role}"] for role in reviewers}
                 failed = {k: v for k, v in reviews.items() if v["status"] == "FAIL"}
             if not failed:
                 clean(self.tree, head)
@@ -1525,8 +2032,7 @@ class Team:
                 context = dict(plan=plan, qa=qa, reviews=reviews)
                 if self.repositories:
                     context["targets"] = {name: path.name for name, path in self.targets(head).items()}
-                self.dispatch("release", "release", head, context)
-                draft = self.collect("release")
+                draft = self.wave([("release", "release", head, context)])["release"]
                 self.finish(head, plan, qa, reviews, draft)
                 return
             failed = repair_feedback(failed, history, self.repositories or ())
@@ -1593,6 +2099,17 @@ class Team:
                  "QA agent evidence follows. Remote CI has not been checked.", qa["coverage"]]
         body.extend(f"- {r['check']} — `{r['command']}` (exit {r['exit']}) — {r['evidence']}" for r in qa["results"])
         body.append("## Independent review")
+        if s.get("same_provider"):
+            body.append("Same-provider review · separate agents. Cross-provider coverage was reduced.")
+        if s.get("routing_history"):
+            body.append("Provider decisions")
+            for event in s["routing_history"]:
+                decision = event.get("authorization") or event["action"]
+                provider = event.get("provider") or event.get("mode")
+                body.append(f"- {event.get('job', 'Run')} · {provider} · {decision}")
+        if s.get("same_provider"):
+            body.extend(f"- {key} · {job_spec(self, job)['kind']}" for key, job in s["jobs"].items()
+                        if job["role"] in (*WRITERS, "qa", *REVIEW_WRITER))
         body.extend(f"- {role} · {r['summary']}" for role, r in reviews.items())
         require(path.parent.resolve() == path.parent, "Unsafe draft directory")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1693,21 +2210,30 @@ def make_demo():
             "one parallel wave. Run python3 -B -m unittest -v. No dependencies or other changes.")
 
 
-def check_runtime(runtime, auto):
-    for name in ["codex", "agy", "git"]:
+def check_runtime(runtime, auto, providers=PROVIDERS):
+    for name in (*providers, "git"):
         require(shutil.which(name), f"Missing {name}")
     if runtime == "gui":
         for cli, option in (("codex", "--no-daemon"), ("agy", "--prompt-interactive")):
+            if cli not in providers:
+                continue
             require(option in cli_options(cli), f"Herdr desktop requires {cli} {option}. Update {cli}.")
     if auto:
-        check_auto_support()
+        check_auto_support(providers)
 
 
 def launch(args):
     runtime, workspace = inside()
     demo = args.cmd == "demo"
     auto = getattr(args, "auto", demo)
-    check_runtime(runtime, auto)
+    mode = getattr(args, "provider", None) or "mixed"
+    require(not args.lead or mode in ("mixed", args.lead), "--lead conflicts with --provider.")
+    config = read(CONFIG)
+    validate_team(config)
+    providers = available_providers(routed(config["roles"], mode))
+    if mode in PROVIDERS and not quota_for({"kind": mode}):
+        require(shutil.which(mode), f"Missing {mode}")
+    check_runtime(runtime, auto, providers)
     name = session_name(args.name) if getattr(args, "name", None) is not None else None
     if demo:
         args.prompt = make_demo()
@@ -1746,13 +2272,16 @@ def launch(args):
     if args.issue is not None:
         task["issue"] = issue_text(repo / issue_repo if multi else repo, args.issue, projects[issue_repo])
     base = bases if multi else bases[repo.name]
-    roles = route(read(CONFIG), model_catalog(), args.lead)
+    baseline = route(config, model_catalog(providers), args.lead)
+    roles = routed(baseline, mode)
+    provider_summary(roles)
     run_id = secrets.token_hex(4)
     folder = STATE / run_id
     branch = "feat/herdr-" + run_id
     folder.mkdir(parents=True)
     state = dict(id=run_id, session_id=run_id, repo=str(repo), runtime=runtime, workspace=workspace, preparing=True,
                  base=base, request=task, issue=args.issue, branch=branch, roles=roles, jobs={}, manual=args.approve,
+                 baseline=baseline, mode=mode, routing=config.get("routing", {}), checked=list(providers),
                  auto=auto, demo=demo, approved=[], minutes=args.minutes, parallel=args.parallel,
                  repairs=args.repairs, security=args.security)
     if multi:
@@ -2047,6 +2576,8 @@ def run_status(team):
         return "completed"
     if repair_state(s)[2]:
         return "exhausted"
+    if s.get("waiting"):
+        return "blocked" if any("needs operator" in w for w in s["waiting"].values()) else "cooldown"
     for job in s["jobs"].values():
         if "reply" not in job:
             path = Path(job["result"])
@@ -2104,6 +2635,8 @@ class Session:
             prompt = s["request"].get("prompt") or (f"Issue #{s['issue']}" if s.get("issue") else "Lead discussion")
             label = f"v{s['revision']} · " if s.get("revision") else ""
             print(f"{i+1:>3}  {s['id']}  {run_status(team):11}  {label}{display_text(prompt)}")
+            if s.get("same_provider"):
+                print("     Same-provider review · separate agents")
             if s.get("candidate"):
                 for name, repo in team.sources.items():
                     print(f"     {display_text(repo.name)}  {revision(s['candidate'], name)}")
@@ -2117,7 +2650,7 @@ class Session:
                     git(parent.sources[name], "rev-parse", "--path-format=absolute", "--git-common-dir"),
                     f"Source repository changed for {path}")
 
-    def follow_up(self, prompt, repairs, task_id=None):
+    def follow_up(self, prompt, repairs, task_id=None, provider=None):
         """Called with both the session and latest run locked."""
         parent = self.latest
         s = parent.s
@@ -2125,22 +2658,20 @@ class Session:
         require(s.get("candidate") and not s.get("cleaned") and not s.get("cleanup_started"),
                 "Continue requires a completed, retained run. Resume any unfinished work first.")
         runtime, workspace = inside()
-        check_runtime(runtime, s.get("auto", False))
         self.verify_sources()
         clean(parent.tree, s["candidate"])
         request = {"prompt": prompt.strip()}
         if "forge" in s["request"]:
             request["forge"] = s["request"]["forge"]
         return self.register(request, s["candidate"], runtime, workspace,
-                             DEFAULT_REPAIRS if repairs is None else repairs, queue_task=task_id)
+                             DEFAULT_REPAIRS if repairs is None else repairs, queue_task=task_id, provider=provider)
 
-    def revise(self, item, repairs):
+    def revise(self, item, repairs, provider=None):
         s = self.latest.s
         require(item["run"] == s["id"] and item["revision"] == s.get("revision", 0)
                 and item["base"] == s["base"] and not s.get("candidate"), "Stale steering request.")
         runtime = self.latest.runtime
         require(inside() == (runtime, s["workspace"]), "Resume in the original Herdr session.")
-        check_runtime(runtime, s.get("auto", False))
         if not s.get("preparing"):
             self.verify_sources()
         require(repairs is None or repairs >= s["repairs"], "Cannot reduce the saved repair limit.")
@@ -2148,16 +2679,27 @@ class Session:
         request["prompt"] = (request.get("prompt", "") + "\n\nOperator " + item["intent"] +
                              " (takes precedence): " + item["text"]).strip()
         return self.register(request, s["base"], runtime, s["workspace"], repairs or s["repairs"],
-                             steering_id=item["id"], revision=item["revision"]+1,
+                             steering_id=item["id"], revision=item["revision"]+1, provider=provider,
                              queue_task=s.get("queue_task"), issue=s.get("issue"), security=item["security"])
 
-    def register(self, request, base, runtime, workspace, repairs, *, issue=None, **metadata):
+    def register(self, request, base, runtime, workspace, repairs, *, issue=None, provider=None, **metadata):
         s = self.latest.s
         rid = secrets.token_hex(4)
         root = STATE / rid
-        config = {key: s[key] for key in ("repo", "repositories", "roles", "manual", "auto", "demo",
+        data = read_controls(self.latest)
+        baseline = s.get("baseline", s["roles"])
+        mode = provider or data.get("default_provider", "mixed")
+        roles = routed(dict(baseline, **data.get("session_roles", {})), mode)
+        if metadata.get("steering_id") and not provider:
+            mode, roles = s.get("mode", "mixed"), s["roles"]
+        resolve_settings(roles)
+        checked = available_providers(roles)
+        check_runtime(runtime, s.get("auto", False), checked)
+        provider_summary(roles)
+        config = {key: s[key] for key in ("repo", "repositories", "routing", "manual", "auto", "demo",
                                           "minutes", "parallel", "security") if key in s}
         state = dict(config, id=rid, session_id=self.id, parent_run=s["id"], request=request,
+                     baseline=baseline, roles=roles, mode=mode, checked=list(checked),
                      issue=issue, runtime=runtime, workspace=workspace, preparing=True, base=base,
                      jobs={}, approved=[], branch="feat/herdr-" + rid,
                      repairs=repairs)
@@ -2195,7 +2737,7 @@ def rename_session(identifier, name):
         print(f"{session.id}  {session.name}")
 
 
-STATES = ("running", "preparing", "paused", "stopped", "steering", "blocked", "exhausted", "completed",
+STATES = ("cooldown", "running", "preparing", "paused", "stopped", "steering", "blocked", "exhausted", "completed",
           "cleanup", "cleaned", "unreadable")
 
 
@@ -2261,6 +2803,11 @@ def status(team):
         return
     print(f"{s['id']}  {s['repo']}  {s['branch']}\n{team.root}")
     print(f"Herdr runtime: {team.runtime.upper()} · {s['workspace']}")
+    print("Providers", s.get("mode", "mixed"))
+    if s.get("same_provider"):
+        print("Same-provider review · separate agents")
+    for key, why in s.get("waiting", {}).items():
+        print(key, why)
     data = read_controls(team)
     print(f"Revision {s.get('revision', 0)} · {len(pending(data))} queued · "
           f"{dispatch_state(team, data) or 'no dispatch hold'}")
@@ -2328,13 +2875,15 @@ def cleanup_plan(team):
     paths = {name: {tree: None} for name, tree in team.paths(team.tree).items()}
     if team.repositories and (team.tree.exists() or team.tree.is_symlink()):
         check_workspace(team.tree, team.sources, partial=True)
-    jobs = dict(s["jobs"])
+    jobs = list(all_attempts(s))
     if "preparing_job" in s:
         pending = s["preparing_job"]
-        jobs[pending["key"]] = pending
-    for key, job in jobs.items():
+        jobs.append((pending["key"], dict(pending, attempt=1+len(s.get("retired", {}).get(pending["key"], [])))))
+    for key, job in jobs:
         tree = Path(job["tree"])
         expected = "lead" if job["role"] == "lead" and tree.name == "lead" else key
+        if job.get("attempt", 1) > 1:
+            expected = f"a{job['attempt']}-{key}"
         require(tree.parent == team.root and tree.name == expected and tree != team.tree,
                 "Unexpected checkout path")
         if team.repositories and not job.get("repo") and (tree.exists() or tree.is_symlink()):
@@ -2383,15 +2932,22 @@ def cleanup_repository(team, name, paths):
     return plan
 
 
+def all_attempts(s):
+    yield from s["jobs"].items()
+    for key, attempts in s.get("retired", {}).items():
+        for job in attempts:
+            yield key, job
+
+
 def check_agent_tabs(team):
-    names = {j["name"] for j in team.s["jobs"].values()}
+    names = {j["name"] for _, j in all_attempts(team.s)}
     if not names:
         return
     if team.runtime == "gui":
         # Core terminals survive closing the window. Launch directories include
         # any tab for which the creation reply never arrived.
         tabs = team.s.get("gui_tabs", {})
-        trees = {j["tree"]: j["name"] for j in team.s["jobs"].values()}
+        trees = {j["tree"]: j["name"] for _, j in all_attempts(team.s)}
         trees[str(team.tree)] = "candidate"
         active = set()
         for term in core("ls")["terminals"]:
@@ -2558,7 +3114,45 @@ def execute_run(team, ui, repairs=None):
             team.ui.leave()
 
 
-def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None, restart=False, drain=False):
+def available_providers(roles):
+    return tuple(p for p in selected_providers(roles) if not quota_for({"kind": p}) and shutil.which(p))
+
+
+def resolve_settings(roles):
+    changed = [role for role in roles.values() if "choices" in role]
+    if not changed:
+        return
+    ids = model_catalog(available_providers({i: r for i, r in enumerate(changed)}))
+    for spec in changed:
+        spec["selected"] = next((m for m in spec["choices"] if m in ids), "")
+
+
+def change_routes(team, mode, roles):
+    s = team.s
+    if s["jobs"]:
+        require(inside() == (team.runtime, s["workspace"]), "Resume in the original Herdr session.")
+    require(not s.get("preparing_job"), "Finish interrupted checkout preparation before changing providers.")
+    resolve_settings(roles)
+    checked = available_providers(roles)
+    check_runtime(team.runtime, s.get("auto", False), checked)
+    team.checked = set(checked)
+    s["checked"] = list(checked)
+    provider_summary(roles)
+    s.setdefault("baseline", team.roles)
+    for job in s["jobs"].values():
+        role = job["role"]
+        old = job_spec(team, job)
+        job.setdefault("route", {k: old[k] for k in ("kind", "selected", "model", "effort") if k in old})
+        if "reply" not in job:
+            job["reroute"] = any(old.get(k) != roles[role].get(k) for k in ("kind", "selected", "effort"))
+    record_routing(s, "operator selection", mode=mode, previous=s.get("mode", "mixed"))
+    s.update(mode=mode, roles=roles)
+    team.roles = roles
+    team.checkpoint()
+
+
+def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None, restart=False, drain=False,
+                   provider=None):
     # Never skip a blocked task. Only a durable candidate unlocks the next one.
     first = True
     while True:
@@ -2583,14 +3177,14 @@ def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None, 
                 waiting = pending(data)
                 if prompt is not None:
                     require(not waiting, "Pending tasks exist. Use /next or /queue run.")
-                    team = session.follow_up(prompt, repairs)
+                    team = session.follow_up(prompt, repairs, provider=provider)
                 elif request:
                     require(request["status"] == "accepted", "Steering preview pending. Inspect /steering.")
-                    team = session.revise(request, repairs)
+                    team = session.revise(request, repairs, provider)
                 elif s.get("candidate"):
                     if waiting:
                         task = waiting[0]
-                        team = session.follow_up(task["prompt"], repairs, task["id"])
+                        team = session.follow_up(task["prompt"], repairs, task["id"], provider)
                     elif first:
                         if ui:
                             team.ui = Dashboard(team)
@@ -2600,6 +3194,13 @@ def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None, 
                         return
                 elif drain:
                     require(s.get("queue_task"), "Resume the unfinished run first.")
+                if provider and team.s["id"] == previous:
+                    require(repairs is None or repairs >= s["repairs"], "Cannot reduce the saved repair limit.")
+                    base = dict(s.get("baseline", team.roles), **data.get("session_roles", {}))
+                    change_routes(team, provider, routed(base, provider))
+                    data.get("transfers", {}).pop(previous, None)
+                    data.get("policies", {}).pop(previous, None)
+                provider = None
                 if team.s["id"] != previous:
                     stack.enter_context(supervisor_lock(team.root))
                     print(f"Session {session.id}  ·  run {len(session.ids)}  ·  {team.s['id']}", flush=True)
@@ -2624,7 +3225,7 @@ def show_agents(team, key=""):
     for job_id, job in jobs.items():
         if key and job_id != key:
             continue
-        spec = team.roles[job["role"]]
+        spec = job_spec(team, job)
         verdict = job.get("reply", {}).get("status", job["phase"])
         print(display_text(f"{job_id:20} {job['name']}  {spec['kind']}  {job.get('pane','—')}  {verdict}"))
         if key:
@@ -2686,7 +3287,7 @@ HELP_TOPICS = {
     "run": ("Resume, continue or hold work", [
         ("/resume [TOTAL]", "Resume unfinished work or raise the repair limit.",
          "/resume 5 allows five repairs in total, including those already used. "
-         "With an active supervisor, /resume opens the viewer in an interactive terminal."),
+         "Use /resume --provider codex to switch unfinished work. An active supervisor opens the viewer."),
         ("/continue TASK", "Start new work from a verified result.",
          "Example  /continue Add CSV export. Use /next if other tasks are queued."),
         ("/pause", "Hold new work at a checkpoint until /resume.",
@@ -2722,6 +3323,22 @@ HELP_TOPICS = {
         ("/withdraw ID", "Withdraw a proposal before it takes effect.",
          "Use the proposal ID from /steering. The decision stays in history."),
     ]),
+    "capacity": ("Team settings, providers and recovery", [
+        ("/team", "Edit providers and models by role.",
+         "Choose installation, session or run settings. Saving defaults leaves active jobs alone."),
+        ("/providers", "Inspect routes, cooldowns and waiting jobs.",
+         "Use /providers --json for machine-readable status and route history."),
+        ("/usage", "Show reported limits and reset times.",
+         "Unknown means the provider has not supplied a usable value."),
+        ("/fallback ROLE POLICY", "Approve a recovery policy for one role.",
+         "Use /fallback frontend codex, model:ID, wait, ask or pause. Review needs its own approval."),
+        ("/wait PROVIDER [SECONDS]", "Report a shared provider cooldown.",
+         "Use /wait agy 1800 for a known half hour or omit seconds if the reset is unknown."),
+        ("/retry JOB", "Reconcile a job or clear a shared cooldown.",
+         "Use /retry agy after recovery or /retry r0-frontend once the original agent has closed."),
+        ("/reassign JOB PROVIDER", "Transfer an unfinished job safely.",
+         "Preview with /reassign r0-frontend codex --dry-run. Close the original agent first. Resume if paused."),
+    ]),
     "session": ("Rename the session, get help or leave", [
         ("/rename NAME", "Change the session's display name.",
          "Example  /rename Order exports. Worktree paths stay the same."),
@@ -2742,7 +3359,7 @@ HELP_TOPICS = {
     ]),
 }
 
-WAIT_COMMANDS = {"/status", "/agents", "/permissions", "/repos", "/pause", "/stop", "/next",
+WAIT_COMMANDS = {"/usage", "/providers", "/wait", "/retry", "/fallback", "/reassign", "/status", "/agents", "/permissions", "/repos", "/pause", "/stop", "/next",
                  "/queue", "/queue edit", "/queue move", "/queue cancel", "/steer", "/clarify",
                  "/steering", "/apply", "/withdraw", "/help", "/back"}
 
@@ -2787,6 +3404,8 @@ def next_actions(team, waiting=False, ui=True):
         return [("/history", "Inspect retained runs and branches.")]
     if state == "cleanup":
         return [("/cleanup --dry-run", "Review interrupted cleanup before retrying.")]
+    if state == "cooldown" or s.get("waiting") and state == "blocked":
+        return [("/providers", "Inspect limits and affected jobs."), ("/help capacity", "Find recovery controls.")]
     if state == "blocked":
         return [("/permissions", "Check the blocked agent's tab."), ("/agents", "Find the job and its report.")]
     if state == "steering":
@@ -2875,7 +3494,12 @@ def show_help(team, query="", *, ui=False, waiting=False, intro=False):
 
 def control_command(team, cmd, arg):
     rid = team.s["id"]
-    if cmd == "/next":
+    if cmd in ("/usage", "/providers"):
+        require(arg in ("", "--json"), "Use --json or no argument.")
+        provider_status(existing(rid), arg == "--json")
+    elif cmd in ("/fallback", "/reassign", "/wait", "/retry"):
+        provider_control(team, cmd[1:], arg.split())
+    elif cmd == "/next":
         queue_command(rid, "add", arg, expected=rid)
     elif cmd == "/queue":
         action, _, value = arg.partition(" ")
@@ -2976,12 +3600,21 @@ def session_console(identifier, ui):
                 continue
             if inspect_run(team, cmd, arg, ui):
                 continue
+            if cmd == "/team":
+                require(not arg, "Use /team to open settings.")
+                team_editor(team)
+                continue
+            provider = None
+            if cmd in ("/queue", "/resume", "/continue", "/restart") and arg.startswith("--provider "):
+                _, provider, *rest = arg.split(maxsplit=2)
+                require(provider in MODES, "Use --provider mixed, codex or agy.")
+                arg = rest[0] if rest else ""
             if cmd == "/queue" and arg == "run":
-                resume_session(session.id, ui, expected=rid, drain=True)
+                resume_session(session.id, ui, expected=rid, drain=True, provider=provider)
             elif control_command(team, cmd, arg):
                 continue
             elif cmd == "/restart":
-                resume_session(session.id, ui, expected=rid, restart=True)
+                resume_session(session.id, ui, expected=rid, restart=True, provider=provider)
             elif cmd == "/cleanup":
                 cleanup_prompt(session, arg)
             elif cmd == "/delete":
@@ -3002,10 +3635,10 @@ def session_console(identifier, ui):
                     team.ui = Dashboard(team)
                     watch(team)
                 else:
-                    resume_session(session.id, ui, repair_limit(arg) if arg else None, expected=rid)
+                    resume_session(session.id, ui, repair_limit(arg) if arg else None, expected=rid, provider=provider)
             elif cmd == "/continue" or not line.startswith("/"):
                 require(team.s.get("candidate"), "Use /steer to change active work or /next for a follow-up.")
-                resume_session(session.id, ui, prompt=arg if cmd == "/continue" else line, expected=rid)
+                resume_session(session.id, ui, prompt=arg if cmd == "/continue" else line, expected=rid, provider=provider)
             else:
                 print("Unknown command. No work dispatched. Use /help to browse commands.")
         except EOFError:
@@ -3014,6 +3647,177 @@ def session_console(identifier, ui):
             print("\nReturned to session. Use /back to leave.")
         except (Stop, OSError, ValueError, subprocess.TimeoutExpired, argparse.ArgumentTypeError) as error:
             print("HerdTeam ·", display_text(error))
+
+
+def settings_menu(title, options, details=""):
+    """A small scrollable picker. Escape cancels without writing any settings."""
+    pos = 0
+    try:
+        sys.stdout.write("\033[?1049h")
+        while True:
+            columns, height = shutil.get_terminal_size()
+            width = max(20, columns - 1)
+            rows = max(1, height - 6)
+            start = max(0, min(pos - rows // 2, len(options) - rows))
+            lines = [terminal_style(cell(title, width, pad=False), "1;36", True), ""]
+            for idx, (key, label) in enumerate(options[start:start+rows], start):
+                line = cell(("› " if idx == pos else "  ") + label, width, pad=False)
+                lines.append(terminal_style(line, "1;36", True) if idx == pos else line)
+            hint = details(options[pos][0]) if callable(details) else details
+            lines.extend(["", cell(hint, width, pad=False), cell("↑↓ Select   Enter Choose   Esc Cancel", width, pad=False)])
+            sys.stdout.write("\033[H\033[2J" + "\n".join(lines))
+            sys.stdout.flush()
+            key = home_key()
+            if key in ("\x1b", "q"):
+                raise KeyboardInterrupt
+            if key in ("\r", "\n"):
+                return options[pos][0]
+            if key in ("j", "k"):
+                pos = (pos + (1 if key == "j" else -1)) % len(options)
+    finally:
+        sys.stdout.write("\033[?1049l")
+        sys.stdout.flush()
+
+
+def save_settings(path, before, after):
+    validate_team(after)
+    require(path.is_file() and not path.is_symlink(), "Choose a regular configuration file.")
+    with path.open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        require(read(path) == before, "Settings changed in another terminal. Reopen Team settings.")
+        backup = path.with_name(path.name + ".bak")
+        save(backup, before)
+        save(path, after)
+        print(f"Saved {path} · backup {backup}")
+
+
+def routing_fields(role, source):
+    return {**{k: v for k, v in role.items() if k not in ROUTING_FIELDS},
+            **{k: source[k] for k in ROUTING_FIELDS if k in source}}
+
+
+def edit_role(config, name, old):
+    provider = settings_menu(f"{name} / Provider", [(p, p) for p in PROVIDERS], "Current · " + old["kind"])
+    role = provider_role(old, provider)
+    families = [(k, k + " · " + ", ".join(ids)) for k, ids in config["models"].items()
+                if strings(ids) and all(model_ok(provider, m) for m in ids)]
+    role["model"] = settings_menu(f"{name} / Model family", families + [("default", "CLI default")],
+                                  "Availability checked before dispatch")
+    if role["model"] == "default":
+        config["models"].setdefault("default", ["default"])
+    role.pop("effort", None)
+    if provider == "codex" and role["model"] != "default":
+        effort = settings_menu(f"{name} / Reasoning effort",
+                               [(x, x) for x in ("default", "low", "medium", "high", "xhigh")])
+        if effort != "default":
+            role["effort"] = effort
+    policies = [(x, x) for x in ("wait", "ask", "pause")]
+    policies += [(p, "Allow transfer to " + p) for p in PROVIDERS if p != provider]
+    policies += [("model:" + m, "Alternate model · " + m) for m in dict.fromkeys(
+        m for _, ids in config["models"].items() for m in ids if m != "default" and model_ok(provider, m))]
+    role["fallback"] = settings_menu(f"{name} / On confirmed quota", policies, "Current · " + old.get("fallback", "wait"))
+    return routing_fields(old, role)
+
+
+def describe_role(role):
+    return (f"{role['kind']} · {role['model']} · effort {role.get('effort', 'default')}"
+            f" · fallback {role.get('fallback', 'wait')}")
+
+
+def team_editor(team=None):
+    try:
+        edit_team(team)
+    except (KeyboardInterrupt, EOFError):
+        print("Settings unchanged.")
+
+
+def edit_team(team):
+    require(sys.stdin.isatty(), "Team settings requires an interactive terminal.")
+    scopes = [("installation", "Installation · new sessions")]
+    data = {}
+    if team:
+        data = read_controls(team)
+        scopes.insert(0, ("session", "Session · future requests"))
+        if not team.s.get("candidate") and not running(team.root):
+            scopes.insert(0, ("run", "Run · unfinished work and repairs"))
+    scope = settings_menu("Team settings / Save to", scopes, str(CONFIG))
+    before = read(CONFIG)
+    validate_team(before)
+    config = dict(before, models=dict(before["models"]), roles=dict(before["roles"]))
+    installed = config["roles"]
+    if scope == "installation":
+        baseline = HERE / ".defaults.json"
+        inherited = read(baseline)["roles"] if baseline.exists() else {}
+    else:
+        baseline = team.s.get("baseline", team.roles)
+        inherited = baseline if scope == "session" else dict(baseline, **data.get("session_roles", {}))
+        installed = dict(baseline, **data.get("session_roles", {})) if scope == "session" else team.roles
+        config["roles"] = {k: dict(v) for k, v in installed.items()}
+        for v in installed.values():
+            if v.get("choices"):
+                config["models"].setdefault(v["model"], v["choices"])
+    options = [(k, f"{k:15} {describe_role(v)}") for k, v in installed.items()]
+    options += [("*", "Reset all routing fields")]
+    if team and scope != "installation":
+        options += [("@", "Whole team · mixed, Codex or AGY")]
+    def hint(k):
+        if k in REVIEW_WRITER:
+            return f"Reviews {REVIEW_WRITER[k]} work · separate agent"
+        return describe_role(installed[k]) if k in installed else scope
+    key = settings_menu(f"Team settings / {scope}", options, hint)
+    mode = None
+    if key == "@":
+        mode = settings_menu("Provider for all roles", [(p, p) for p in MODES])
+        config["roles"] = routed(dict(baseline, **data.get("session_roles", {})), mode)
+    else:
+        reset = key == "*" or settings_menu(key, [(False, "Edit routing"), (True, "Reset routing")])
+        for k in installed if key == "*" else [key]:
+            if reset:
+                require(k in inherited, f"No installed defaults for {k}.")
+                config["roles"][k] = routing_fields(installed[k], inherited[k])
+            else:
+                config["roles"][k] = edit_role(config, k, installed[k])
+            if scope != "installation":
+                role = config["roles"][k]
+                config["roles"][k] = dict(role, selected="", choices=config["models"][role["model"]])
+    validate_team(config)
+    print(f"\nTeam settings · {scope} · {CONFIG}")
+    for k, role in config["roles"].items():
+        if role != installed[k] or k == key:
+            print(f"{k}  {describe_role(installed[k])}\n  → {describe_role(role)}")
+        override = os.getenv("HERDTEAM_MODEL_" + k.upper().replace("-", "_"))
+        if override:
+            require(model_ok(role["kind"], override), f"Incompatible environment override for {k}.")
+            print(f"  {k} · environment override {display_text(override)} (unsaved)")
+    provider_summary(config["roles"])
+    if scope == "installation":
+        if CONFIG != HERE / "team.json":
+            require(input(f"External file {CONFIG}. Type edit to select it > ").strip() == "edit", "Cancelled.")
+    else:
+        print("Current jobs keep their evidence. Transfers require closed agents.")
+    if input("Type save to confirm provider access and routing > ").strip() != "save":
+        return
+    if scope == "installation":
+        save_settings(CONFIG, before, config)
+        return
+    rid = team.s["id"]
+    with locked_session(rid), controls(rid, rid) as (session, latest):
+        require(data == latest and team.s == session.latest.s, "Session changed. Reopen settings.")
+        if scope == "session":
+            if mode:
+                latest["default_provider"] = mode
+            else:
+                latest["default_provider"] = "mixed"
+                for k in installed if key == "*" else [key]:
+                    if reset:
+                        latest.setdefault("session_roles", {}).pop(k, None)
+                    else:
+                        latest.setdefault("session_roles", {})[k] = config["roles"][k]
+        else:
+            change_routes(session.latest, mode or "mixed", config["roles"])
+            latest.get("transfers", {}).pop(rid, None)
+            latest.get("policies", {}).pop(rid, None)
+        print(f"Saved {scope} settings.")
 
 
 def home_key():
@@ -3041,6 +3845,7 @@ HOME_KEYS = {
         ("Q  or  Esc", "Leave the session manager."),
     ],
     "Work": [
+        ("S", "Team settings · choose providers and models."),
         ("N", "Start a new task in the current directory."),
         ("R", "Resume the selected session."),
         ("C", "Continue a verified session with a new task."),
@@ -3090,6 +3895,10 @@ def home_frame(rows, selected, query, state, local, columns, height):
         footer.insert(0, "")
     if width >= 71 and height >= 14:
         footer += ["N New        R Resume      C Continue  T Tasks     A Rename"]
+    if height >= 10:
+        footer.append("S Team settings")
+    else:
+        footer[0] = "? Keys  S Team  Q Quit"
     if rows:
         footer.append("X Clean run  D Delete session" if width >= 29 else "X Clean  D Delete")
     page = max(1, height - len(lines) - len(footer) - 1)
@@ -3113,6 +3922,10 @@ def home_frame(rows, selected, query, state, local, columns, height):
             text = terminal_style(text, "1", True)
         frame.append(text)
     return "\n".join(frame)
+
+
+def home_provider(action):
+    return settings_menu(action + " / Provider", [(None, "Keep saved settings")] + [(p, p) for p in MODES])
 
 
 def home():
@@ -3148,10 +3961,13 @@ def home():
                 state, selected = value or None, 0
             elif key == "l":
                 local, selected = not local, 0
+            elif key == "s":
+                team_editor()
             elif key == "n":
                 task = input(f"New task in {Path.cwd()} > ").strip()
                 if task:
-                    main(["run", "--", task])
+                    provider = settings_menu("New run / Provider", [(p, p) for p in MODES])
+                    main(["run", "--provider", provider, "--", task])
             elif rows:
                 sid = rows[selected]["id"]
                 if key in ("\r", "\n"):
@@ -3176,9 +3992,13 @@ def home():
                 elif key == "w":
                     main(["status", sid, "--watch"])
                 elif key == "r":
-                    main(["resume", sid])
+                    provider = home_provider("Resume")
+                    main(["resume", sid] + (["--provider", provider] if provider else []))
                 elif key == "c":
-                    resume_session(sid, True, prompt=input("Follow-up > "), expected=rows[selected]["latest"])
+                    resume_session(sid, True, prompt=input("Follow-up > "), expected=rows[selected]["latest"],
+                                   provider=home_provider("Continue"))
+        except KeyboardInterrupt:
+            continue
         except (Stop, OSError, ValueError, subprocess.TimeoutExpired) as error:
             print("HerdTeam ·", display_text(error))
             input("Enter to return ")
@@ -3278,13 +4098,39 @@ def main(argv=None):
         if name in {"steer", "clarify", "apply", "withdraw"}:
             control.add_argument("value")
         if name == "restart":
+            restart_parser = control
             control.add_argument("--plain", action="store_true")
+    for action in (diag, run, demo, resume, follow, queue, restart_parser):
+        action.add_argument("--provider", choices=MODES, help="Use mixed routing or one provider for this run")
+    settings = cmds.add_parser("team", help="Edit role settings without launching agents")
+    settings.add_argument("id", nargs="?")
+    for syntax, description, _ in HELP_TOPICS["capacity"][1][1:]:
+        name = help_key(syntax)[1:]
+        action = cmds.add_parser(name, help=description)
+        action.add_argument("id")
+        if name in ("usage", "providers"):
+            action.add_argument("--json", action="store_true")
+        else:
+            action.add_argument("values", nargs="+")
+            if name in ("fallback", "reassign"):
+                action.add_argument("--dry-run", action="store_true", help="Preview without saving")
     args = cli.parse_args(argv)
+    if args.cmd == "team":
+        team_editor(Session(args.id).latest if args.id else None)
+        return
+    if args.cmd in ("usage", "providers", "fallback", "wait", "retry", "reassign"):
+        team = Session(args.id).latest
+        if args.cmd in ("usage", "providers"):
+            provider_status(team, args.json)
+        else:
+            require(args.id in (team.s["id"], team.s.get("session_id")), "Choose the current run.")
+            provider_control(team, args.cmd, args.values + (["--dry-run"] if getattr(args, "dry_run", False) else []))
+        return
     if args.cmd in {"upgrade", "uninstall"}:
         manage_installation(args)
         return
     if args.cmd == "doctor":
-        doctor(args.lead)
+        doctor(args.lead, args.provider or "mixed")
         return
     if args.cmd in {"list", "ls"}:
         list_sessions(args)
@@ -3305,13 +4151,14 @@ def main(argv=None):
     session = Session(args.id)
     team = session.latest if args.id == session.id else existing(args.id)
     if args.cmd == "queue":
+        require(not args.provider or args.action == "run", "Use --provider with queue SESSION_ID run.")
         if args.action == "run":
             require(not args.values, "Use queue SESSION_ID run.")
-            resume_session(args.id, ui, expected=session.ids[-1], drain=True)
+            resume_session(args.id, ui, expected=session.ids[-1], drain=True, provider=args.provider)
         else:
             queue_command(args.id, args.action, " ".join(args.values), expected=session.ids[-1])
     elif args.cmd == "restart":
-        resume_session(args.id, ui, expected=session.ids[-1], restart=True)
+        resume_session(args.id, ui, expected=session.ids[-1], restart=True, provider=args.provider)
     elif args.cmd in {"steer", "clarify", "steering", "pause", "stop", "apply", "withdraw"}:
         require(args.id in {session.id, session.ids[-1]}, "Choose the current run.")
         control_command(session.latest, "/" + args.cmd, getattr(args, "value", ""))
@@ -3335,7 +4182,7 @@ def main(argv=None):
             watch(team)
         else:
             status(team)
-    elif (args.cmd == "resume" and args.prompt is None and args.repairs is None and ui
+    elif (args.cmd == "resume" and not args.provider and args.prompt is None and args.repairs is None and ui
           and sys.stdin.isatty() and args.id in {session.id, session.ids[-1]}
           and not session.latest.s.get("cleaned") and not session.latest.s.get("cleanup_started")
           and (session.latest.s.get("candidate") or running(session.latest.root))):
@@ -3345,7 +4192,7 @@ def main(argv=None):
             session.latest.ui = Dashboard(session.latest)
             watch(session.latest)
     else:
-        resume_session(args.id, ui, args.repairs, args.prompt, expected=session.ids[-1])
+        resume_session(args.id, ui, args.repairs, args.prompt, expected=session.ids[-1], provider=args.provider)
 
 
 if __name__ == "__main__":
