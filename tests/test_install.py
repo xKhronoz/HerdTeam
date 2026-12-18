@@ -176,3 +176,14 @@ exec "$REAL_GIT" "$@"
         self.assertIn("--local", run.stderr)
         self.cli("upgrade", "--local")
         self.assertFalse(self.backups())
+
+    def test_per_role_routing_survives_upgrade(self):
+        path = self.dest / "team.json"
+        config = json.loads(path.read_text())
+        config["roles"]["frontend"].update(kind="codex", model="sol", effort="high", fallback="agy")
+        config["routing"] = {"max_fallbacks": 2, "cross_provider": True}
+        path.write_text(json.dumps(config))
+        self.cli("upgrade", "--local")
+        self.assertEqual(json.loads(path.read_text()), config)
+        self.assertIn("--provider", self.cli("resume", "--help").stdout)
+        self.assertIn("team", self.cli("--help").stdout)

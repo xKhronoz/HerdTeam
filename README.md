@@ -6,7 +6,7 @@ Give one lead a prompt, a GitHub issue or a GitLab issue. HerdTeam coordinates O
 
 ## Requirements
 
-Choose **one Herdr runtime**. Install both agent CLIs and make sure the tools are on your terminal’s `PATH`.
+Choose **one Herdr runtime**. Mixed teams use both agent CLIs. For a single-provider run, install only the selected CLI. Keep the tools on your terminal’s `PATH`.
 
 | Required tool | Purpose and setup | Check |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ Choose **one Herdr runtime**. Install both agent CLIs and make sure the tools ar
 
 ## Install on macOS
 
-For native tabs, install the [Herdr desktop app](https://herdr.dev/) and open a terminal in a local space. If you prefer the TUI, install it with `brew install herdr` and start `herdr`. Then install any missing tools and sign in to both providers.
+For native tabs, install the [Herdr desktop app](https://herdr.dev/) and open a terminal in a local space. If you prefer the TUI, install it with `brew install herdr` and start `herdr`. Install and sign in to the providers you plan to use.
 
 ```sh
 brew install python3 git
@@ -74,6 +74,18 @@ No separate uninstall step is needed. Future upgrades use the original checkout 
 ## Bundled skills
 
 All 15 skills assigned by [team.json](team.json) are included in [skills/](skills/README.md). Each agent gets its assigned instructions and supporting files in its run directory. Neither provider requires a separate skill installation. `herdteam doctor` lists each role and its available skills.
+
+## When one provider runs out of quota
+
+Use `--provider codex` to run every role on Codex, including frontend, tests, QA and review. Use `--provider agy` for the reverse. QA and review still run in separate tabs. Mixed routing is the default.
+
+```sh
+herdteam run --provider codex "Add a settings page"
+herdteam resume SESSION_ID --provider codex
+herdteam continue SESSION_ID --provider agy "Add form validation"
+```
+
+Press **S** on the home screen or use **/team** in a session to choose providers, models and fallback per role. Use **/providers** to inspect a wait. If a job was already sent, inspect and close its original agent before transferring it. See [provider controls and safe recovery](docs/Herdr-Team-Guide.md#provider-routing-and-recovery).
 
 ## Work in any local repository
 

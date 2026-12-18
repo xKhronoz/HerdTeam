@@ -1345,6 +1345,16 @@ class DesktopTests(WorkflowFixture):
             ht.cleanup(team)
         self.assertFalse(team.tree.exists())
 
+    def test_single_provider_desktop_workspace_keeps_every_gate(self):
+        self.workspace()
+        team = self.launch_cli("run", "--provider", "codex", "--security", "greet")
+        team.execute()
+        self.assertEqual({p["argv"][0] for p in self.launches}, {"codex"})
+        self.assertTrue(team.s["same_provider"])
+        for role in ("qa", "review", "security"):
+            self.assertEqual(team.s["jobs"]["r0-" + role]["reply"]["sha"], team.s["candidate"])
+        ht.cleanup_plan(team)
+
     def test_gui_demo_launches_both_clis_and_reuses_idle_lead(self):
         self.agents.qa = "fail-once"
         with patch.object(ht, "herdr", side_effect=AssertionError("unexpected TUI call")), \
