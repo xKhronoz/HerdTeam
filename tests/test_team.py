@@ -170,6 +170,7 @@ class WorkflowFixture(unittest.TestCase):
                                     "HERDTEAM_GITLAB_HOST": "",
                                     "HC_TERMINAL_ID": "", "HERDR_ENV": "1", "HERDR_WORKSPACE_ID": "w7"}),
             patch.object(ht, "STATE", self.base / "runs"),
+            patch.object(ht, "read_usage", side_effect=ht.Stop("offline fixture")),
             patch.object(ht, "model_catalog", return_value={"gpt-6.3-astra", "gemini-4-neon-high"}),
             patch.object(ht, "herdr", self.agents),
             patch.object(ht, "terminal_ui", return_value=False),

@@ -36,7 +36,7 @@ agy --version
 
 ### Sign in to your selected providers
 
-Run each login command once if needed. Follow the prompts for [Codex](https://developers.openai.com/codex/cli/reference/) and [Antigravity](https://antigravity.google/docs/install/?tab=cli). Live runs need network access and available model quota on both accounts.
+Run each login command once if needed. Follow the prompts for [Codex](https://developers.openai.com/codex/cli/reference/) and [Antigravity](https://antigravity.google/docs/install/?tab=cli). Live runs need network access and available model quota for the selected providers.
 
 ```sh
 codex login
@@ -306,6 +306,32 @@ Press **S** from the session list, including when empty, or run `herdteam team`.
 - Session changes apply to future requests. A run override applies to unfinished work and repairs. Existing reports stay bound to their original candidate. Changing a setting never sends an agent prompt.
 - The editor is offline. A listed family is a preference, not a guarantee of availability. Inspect environment overrides before saving. Use `doctor` with the intended provider to check the installation.
 
+### Automatic quota checks
+
+Use these read-only commands without an open session. They do not submit model prompts, consume reset credits or change billing settings.
+
+```sh
+herdteam usage
+herdteam usage --provider agy --refresh
+herdteam usage --provider codex --json
+herdteam usage SESSION_ID --refresh --json
+```
+
+During a run, `/usage` and `/providers` include quota windows, the last check and reset times. Add `--refresh` to bypass the shared cache. JSON includes the observed windows under `usage` and the separate operator or Herdr cooldowns under `limits`. Each window reports a remaining amount, units and a Unix reset time. Text output shows local time and zone.
+
+| Provider | Query | Interpretation |
+| --- | --- | --- |
+| [Antigravity](https://antigravity.google/docs/cli/commands/usage/) | `agy usage --json` with CLI 1.5.22 or newer and a supported account sign-in | Read the five-hour and weekly buckets for Gemini or the separate Claude/GPT group. A Gemini API key does not support this command. |
+| [Codex](https://developers.openai.com/codex/app-server/) | `account/rateLimits/read` over local app-server stdio | Read ChatGPT limits. Use the reported duration of each window, including when a weekly window appears first. Additional metered pools are displayed separately. |
+
+The scheduler checks the selected providers on start, resume and continuation, and checks the actual destination before dispatch or approved fallback. A Codex-only run never queries AGY. A still-working turn can finish even after spending the last allowance. A late valid report takes precedence over another attempt.
+
+- A zero remaining balance in either required window holds that pool. If both are empty, the later reset controls recovery. Check again before releasing the hold. A missing balance stays unknown. An incomplete refresh cannot clear an earlier exhausted window. If Codex supplies its ordinary-usage permission field, recovery requires positive permission.
+- For AGY, a pinned Gemini model uses `gemini` and a pinned Claude or GPT model uses `3p`. For an unknown CLI default, set `HERDTEAM_AGY_GROUP=gemini` or `HERDTEAM_AGY_GROUP=3p` to identify the pool. Otherwise HerdTeam only infers a block when both groups are exhausted. For Codex, an exact matching model limit takes precedence over the standard `codex` pool, subject to account-wide restrictions.
+- A missing CLI, incompatible response, sign-in problem or timeout leaves usage unavailable. Initial availability is never inferred from silence. The normal provider checks, operator controls and structured Herdr signals remain in effect. If the reset stays unknown, inspect the account and run `/usage --refresh` before resuming.
+- Checks use the local signed-in CLIs and may access provider services. Set `HERDTEAM_USAGE=off` to disable these checks or set it to `agy` or `codex` to allow only that adapter. This leaves manual and Herdr cooldowns intact. Querying an account never approves a fallback.
+- Sessions sharing `HERDTEAM_HOME` reuse sanitized snapshots in `usage-agy.json` and `usage-codex.json` for up to 60 seconds, with earlier refresh at a blocking reset. The cache excludes raw CLI output, credentials, account IDs and credit details. Use separate state directories for separate account profiles and refresh after changing accounts.
+
 ### Limits and fallback
 
 | Supervisor | Shell | Effect |
@@ -319,9 +345,9 @@ Press **S** from the session list, including when empty, or run `herdteam team`.
 
 Append `--dry-run` to `fallback` or `reassign` to preview the change. You can use a second terminal during a wait. After a supervisor exits, run `resume` in the original workspace. A stop still requires `restart`. A timer cannot override a pending steering decision.
 
-**Example overnight wait.** AGY reports a reset in 90 minutes. Use `/wait agy 5400` if that signal is missing. A five-hour plan window alone does not establish the remaining time. Independent jobs in the same wave keep running. Integration and later queued tasks wait for verification. Known waits suspend that job’s timer and consume no repairs. At the deadline the scheduler reevaluates eligibility. A still-open interrupted agent needs inspection. With an unknown reset the supervisor rechecks shared state three times with backoff, then asks for help. No agent prompt is used as a quota probe.
+**Example overnight wait.** AGY reports a reset in 90 minutes. Use `/wait agy 5400` if that signal is missing. A five-hour plan window alone does not establish the remaining time. Independent jobs in the same wave keep running. Integration and later queued tasks wait for verification. Known waits suspend that job’s timer and consume no repairs. At the deadline the scheduler reevaluates eligibility. A still-open interrupted agent needs inspection. With an unknown reset the supervisor rechecks shared state before asking for help. No agent prompt is used as a quota probe.
 
-**Signals.** On desktop HerdTeam checks structured Core terminal status. In the TUI it checks Herdr agent records. When supplied, explicit quota codes such as `usage_limit_reached` and `quota_exhausted` trigger quota recovery. A generic 429 indicates throttling only. Reported `retry_after` seconds and timezone-aware `reset_at` timestamps or Unix seconds set the deadline. Observations are stored in `limits.json` as Unix time and displayed in local time. Missing values stay unknown. CLI versions and integrations vary. HerdTeam does not poll account endpoints, inspect terminal text or infer quota from silence, a permission prompt or a failed check. When the tab is the only source, report the limit manually.
+**Signals.** On desktop HerdTeam checks structured Core terminal status. In the TUI it checks Herdr agent records. When supplied, explicit quota codes such as `usage_limit_reached` and `quota_exhausted` trigger quota recovery. A generic 429 indicates throttling only. Reported `retry_after` seconds and timezone-aware `reset_at` timestamps or Unix seconds set the deadline. Observations are stored in `limits.json` as Unix time and displayed in local time. Missing values stay unknown. CLI versions and integrations vary. These signals supplement the account checks. HerdTeam does not inspect terminal text or infer quota from silence, a permission prompt or a failed check. When the tab is the only source, report the limit manually.
 
 **Policy.** Default `wait` keeps the intended provider. `ask` and `pause` require operator intervention for a blocked assignment. A provider name authorizes that provider for the role. `model:ID` allows a compatible alternative only for a confirmed independent model pool. Shared limits cover all models by default. Each job gets at most one automatic change. The optional top-level `routing` object in `team.json` supports the following constraints.
 

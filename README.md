@@ -77,6 +77,15 @@ All 15 skills assigned by [team.json](team.json) are included in [skills/](skill
 
 ## When one provider runs out of quota
 
+HerdTeam checks the selected CLIs for remaining quota and reset times before dispatch. Check both accounts without starting a run with `herdteam usage`. Inside a session, use `/usage --refresh`. Missing values stay unknown. Only an approved fallback can move a task automatically.
+
+```sh
+herdteam usage --provider agy --refresh
+herdteam usage --provider codex --json
+```
+
+The CLI queries may contact the providers’ account services. Set `HERDTEAM_USAGE=off` to disable account queries. See [quota checks and privacy](docs/Herdr-Team-Guide.md#automatic-quota-checks) for supported sign-ins and how to limit checks to one provider.
+
 Use `--provider codex` to run every role on Codex, including frontend, tests, QA and review. Use `--provider agy` for the reverse. QA and review still run in separate tabs. Mixed routing is the default.
 
 ```sh
