@@ -663,6 +663,80 @@ When you use `--approve`, the supervisor leaves the live display to show the pla
 
 The dashboard uses the Python standard library. Set `NO_COLOR=1` for a monochrome layout. Redirection, CI and terminals with `TERM=dumb` default to the original log format. Use `--plain` with `run`, `demo` or `resume` to keep the full event log and JSON plan visible in any terminal.
 
+### Recover a blocked verification
+
+When a QA or review agent reports a missing dependency or unavailable runtime, inspect its evidence before allocating another repair. Use the original Herdr space or workspace to retry. Older runs work from their saved jobs and results.
+
+```bash
+herdteam recovery a1b2c3d4
+herdteam env a1b2c3d4 check
+herdteam recover a1b2c3d4 --dry-run
+herdteam recover a1b2c3d4
+```
+
+1. The preview checks the candidate commits, report and retry budget. It lists possible Maven inputs from successful QA on the same commits.
+2. If no Maven cache is ready, an interactive recovery can offer to import those directories. Check the paths and type `import` only for trusted inputs. For a noninteractive shell, import them explicitly first.
+3. The supervisor archives the blocked attempt and creates a fresh agent checkout, mailbox and dependency copy. All jobs remain bound to their recorded commits. Previously completed jobs are reused.
+4. The replacement agent reruns verification. A successful result proceeds through the remaining gates. A confirmed defect still follows the normal repair rules. If multiple jobs are blocked, use `/recover JOB` to choose one.
+
+**Recovery does not increase the repair total.** Only read-only verification roles can retry automatically. Writer edits, provider safety holds, permission prompts, quota holds, unknown blockers and confirmed defects require their existing handling. A blocked agent cannot approve its own verification by reporting an environment problem. Closed or still-open original tabs keep their original reports. Inspect those tabs before cleanup.
+
+| Session command | CLI example | Purpose |
+| --- | --- | --- |
+| `/env` | `herdteam env a1b2c3d4` | Discover manifests, runtime binaries and local container images. |
+| `/env check` | `herdteam env a1b2c3d4 check` | Verify cache contents and check Maven BOM availability. |
+| `/env profiles` | `herdteam env a1b2c3d4 profiles --json` | See profile fingerprints, previous successful usage and current inputs. |
+| `/cache` | `herdteam cache a1b2c3d4` | Inspect dependency counts, generations and bytes. |
+| `/cache import maven PATH` | `herdteam cache a1b2c3d4 import maven PATH1 PATH2 --repo api` | Combine trusted dependency directories into a new snapshot. |
+| `/cache verify` | `herdteam cache a1b2c3d4 verify` | Check every saved artifact against its recorded digest. |
+| `/cache prune` | `herdteam cache a1b2c3d4 prune --dry-run` | Preview expired and superseded snapshots. |
+| `/cache clean` | `herdteam cache a1b2c3d4 clean --dry-run` | Preview all matching snapshots. Both removal actions require confirmation without the preview flag. |
+| `/recovery` | `herdteam recovery a1b2c3d4 --json` | List blocked verification jobs, categories, attempts and remaining retries. |
+| `/recover` | `herdteam recover a1b2c3d4 r2-qa` | Retry the blocked job and continue the existing run. |
+| `/verification` | `herdteam verification a1b2c3d4 --json` | Show check results, status and source of evidence. |
+| `/verification maven` | `herdteam verification a1b2c3d4 maven --repo api` | Explicitly run the isolated offline build described below. |
+| `/knowledge` | `herdteam knowledge a1b2c3d4` | Read discoveries from successful QA and session notes. |
+| `/knowledge add TEXT` | `herdteam knowledge a1b2c3d4 add "Use synthetic fixtures"` | Give future agents a session note. Keep secrets out of shared notes. |
+
+#### Environments and dependency storage
+
+HerdTeam scans up to five subdirectory levels in each relevant checkout. It identifies supported manifests, hashes build inputs, records tool paths and inspects compatible local Maven Docker images. Preflight reports missing host tools as advisory because agents can use a container or a separate JDK. It cannot prove every transitive dependency is available. Agents report missing dependencies separately from test failures. Execution profiles and successful usage are saved with the run. The next request in the session can recognize an unchanged profile. Operator notes are stored in the session controls.
+
+Dependency snapshots live in `$HERDTEAM_HOME/cache/projects`, under the state directory by default. Scope includes the repository path, Git identity and configuration fingerprint, OS, architecture and package manager. Reusing the same trusted checkout allows separate sessions to share its snapshots. Use separate state directories for different trust or package source boundaries. A new import replaces the active selection. Supply all required roots in one command. Conflicting payloads and symlinks are rejected. SHA-256 manifests detect changes after import. Local metadata and checksums do not authenticate a publisher, so import only trusted sources.
+
+| Manager | Input directory and coverage |
+| --- | --- |
+| Maven | Local repository root. Imports release JARs and POMs with Maven Central metadata and matching checksum sidecars. No settings, snapshots or credentials. |
+| Gradle | Gradle user home. Imports content-hashed dependency files under `caches/modules-2/files-2.1`. |
+| npm | npm cache root. Imports verified SHA-512 payloads from `_cacache/content-v2`. Request logs and HTTP metadata are excluded. |
+| pip | Trusted wheel directory. Imports wheel files for offline installation. |
+
+The Gradle and npm adapters supply artifacts only. A fresh build may also need resolver metadata. Images must already be present locally. No agent receives write access to the shared store through this feature. Each relevant job gets a private copy under its mailbox. Normal run cleanup removes those copies and preserves shared caches. Inspect or prune project caches before removing the final checkout. Cache limits apply per repository and manager, excluding private job copies. Expired generations are ignored until pruned or refreshed.
+
+#### Retry limits and evidence
+
+Edit the optional `recovery` section in the installed `team.json`. These are the defaults.
+
+```json
+{
+  "recovery": {
+    "enabled": true,
+    "environment_retries": 2,
+    "dependency_retries": 2,
+    "flaky_test_retries": 1,
+    "retry_backoff_seconds": 15,
+    "cache_max_mb": 2048,
+    "cache_days": 30
+  }
+}
+```
+
+Limits apply per logical job, including across restarts. Set `enabled` to false for manual retries only. Dependency and restricted-network failures share a budget and require existing managed inputs. Runtime and environment failures share another. A suspected flaky test needs an explicit blocked handoff and has its own diagnostic budget. A confirmed failed test stays failed. Automatic retries observe the backoff. No retry changes provider permissions or authorizes network access.
+
+The verification register distinguishes agent reports from supervisor checks. A previous QA summary can explain how to run a build. It cannot authorize delivery. Focused QA receives targeted checks. Full QA retains every required check. Matching supervisor whitespace evidence can be shared within the active process. The supervisor repeats the final Git check before producing a draft.
+
+For a trusted project with blocked QA, `/verification maven` explicitly runs an offline clean verification in a local, network-disabled Maven container. It requires a single matching Maven module, an existing Maven Temurin image in its Dockerfile and a managed cache. The supervisor sends committed sources and a fresh dependency copy through standard input. The non-root container has a read-only root filesystem, temporary working storage and no host mounts. A successful build with a clean test summary records an evidence fingerprint. A different image ID, platform, dependency snapshot, manifest, candidate, command or check list prevents reuse. The job still needs its complete QA handoff, any additional checks and all applicable reviews.
+
 ### Guide a repair
 
 Use `/help repair` in the session or run the equivalent commands from a terminal. These controls apply to the current run. A new request starts with its own settings.

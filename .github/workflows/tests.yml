@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - herdteam
+      - herd_environment.py
       - team.json
       - install.sh
       - tests/**
@@ -14,6 +15,7 @@ on:
     branches: [main]
     paths:
       - herdteam
+      - herd_environment.py
       - team.json
       - install.sh
       - tests/**
