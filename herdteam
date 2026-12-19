@@ -735,7 +735,8 @@ Use only roles in available_writers. Put independent assignments in the same
 wave, with disjoint owned files or directory prefixes. Paths are literal relative paths, no
 globs, trailing slashes, dot or root. Put dependent changes in a later wave. The supervisor
 always runs independent QA and review. Set security true for auth, permissions, secrets,
-supply chain, personal data, CI or infrastructure changes. State precise acceptance criteria
+supply chain, personal data, CI or infrastructure changes. Specify documented controls and
+regressions for defensive checks. Leave external assurance to the operator. State precise acceptance criteria
 and required verification checks. Preserve the original goal, acceptance and checks on repair.
 No repository edits. Tell the user what you decided and why."""
 
@@ -750,6 +751,7 @@ REPORTS = {
     "qa": dict(results=[dict(check="exact string from plan.checks", command="actual command or manual steps",
                               exit=0, evidence="observed outcome")], coverage="observed behavior for each criterion"),
     "review": dict(findings=[]),
+    "security": dict(findings=[], completed_checks=["control or regression and observed result"], outstanding_checks=[]),
     "release": dict(title="concise title", body="concise Markdown description")
 }
 
@@ -787,7 +789,14 @@ def guidance(role, draft_kind="pull request", workspace=False):
                     "Omit issue closing lines and verification evidence. No edits.")
         return (f"No repository edits. Write the {draft_kind} title and description only to the JSON report. "
                 "The supervisor adds any issue closing line and verification evidence. Do not duplicate them.")
-    return ("No repository edits. Keep reviews defensive. Focus on correctness, prevention and remediation. "
+    scope = ("Verify only documented defensive controls, agreed acceptance criteria and regression tests. "
+             "Independent vulnerability discovery is outside the agent assignment. "
+             "No agent can attest external assurance. ")
+    if role == "security":
+        scope += ("List each completed check with evidence in completed_checks and remaining requirements "
+                  "in outstanding_checks. If restricted, return BLOCKED with blocker provider_policy and "
+                  "identify the incomplete requirement in safe terms. Never report OK with outstanding checks. ")
+    return (scope + "No repository edits. Keep reviews defensive. Focus on correctness, prevention and remediation. "
             "Omit unnecessary exploit details. Use FAIL with findings as a list of strings (path, line, consequence "
             "and correction) for actionable defects and BLOCKED for unverifiable claims. "
             "Start each finding with P0 (critical), P1 (high), P2 (required) or P3 (optional polish only). "
@@ -1659,8 +1668,165 @@ def policy_report(report):
     return report.get("status") == "BLOCKED" and report.get("blocker") == "provider_policy"
 
 
+def review_progress(report):
+    """Keep reported observations distinct from supervisor-validated verdicts."""
+    def notes(field):
+        rows = report.get(field)
+        return [r for r in rows if nonempty(r)] if isinstance(rows, list) else []
+
+    return dict(summary=report.get("summary", ""), completed=notes("completed_checks") or notes("results"),
+                outstanding=notes("outstanding_checks"))
+
+
+def review_status(key, job):
+    report = job.get("reply")
+    state = "collected" if report else "pending"
+    if not report:
+        path = Path(job["result"])
+        if path.is_file():
+            report = read(path)
+            if not isinstance(report, dict) or report.get("sha") != job["sha"]:
+                return dict(job=key, state="invalid", status="unverified", summary="Check the handoff and SHA.",
+                            completed=[], outstanding=[])
+            if report.get("status") == "BLOCKED":
+                state = "blocked"
+            elif report.get("status") not in ("OK", "FAIL") or report.get("blocker") == "provider_policy":
+                state = "invalid"
+            else:
+                state = "awaiting validation"
+        elif job.get("policy_blocked"):
+            state = "blocked"
+    report = report or {}
+    row = dict(job=key, state=state, status=report.get("status", "pending"), **review_progress(report))
+    if job.get("policy_blocked") or policy_report(report):
+        row["policy_hold"] = True
+        if state == "blocked" and not row["outstanding"]:
+            row["outstanding"] = ["Provider restriction. Inspect the original tab and handoff for the unfinished check."]
+    if job.get("policy_history"):
+        row["policy_history"] = job["policy_history"]
+        if not report:
+            last = job["policy_history"][-1]
+            row["completed"] = last["completed"]
+            row["outstanding"] = last["outstanding"] or row["outstanding"]
+            row["summary"] = "Last policy handoff · " + last["summary"]
+    return row
+
+
+def print_review(row, *, detail=False):
+    width = max(30, min(shutil.get_terminal_size().columns - 5, 108))
+    def note(text):
+        print(textwrap.fill(display_text(text), width, initial_indent="    ", subsequent_indent="    "))
+
+    print(display_text(f"  {row['job']} · {row['state']} · reported {row['status']}"))
+    for text in row["outstanding"]:
+        note("Outstanding · " + text)
+    if row["summary"]:
+        note(row["summary"] if detail or row["state"] == "blocked" else
+             textwrap.shorten(display_text(row["summary"]), 220, placeholder="…"))
+    if detail:
+        for text in row["completed"]:
+            note("Reported complete · " + text)
+    elif row["completed"]:
+        note(f"{len(row['completed'])} reported results · /agents {row['job']} for details")
+    if row.get("policy_hold"):
+        if row["state"] == "awaiting validation":
+            print("    Replacement handoff present. Use /resume to validate it against the original candidate.")
+        else:
+            print("    Resolve the provider restriction in the original tab. No automatic retry or reassignment.")
+
+
+def assurance_request(s, gate):
+    reports = verification_reports(s, gate)
+    sha = reports["qa"]["sha"]
+    binding = [s["id"], gate, s["base"], sha, s["jobs"][gate + "-qa"].get("required_checks"),
+               reports, s.get("triage", [])]
+    return dict(gate=gate, sha=sha, token=environment.digest(binding)[:20])
+
+
+def assurance_pending(s):
+    return s.get("external_assurance") and s.get("assurance_request") and not s.get("assurance_receipt")
+
+
+def check_assurance(team, gate, *, prepare=False):
+    s = team.s
+    if not s.get("external_assurance"):
+        return
+    request = assurance_request(s, gate)
+    if prepare and s.get("assurance_request") != request:
+        clean(team.tree, request["sha"])
+        s["assurance_request"] = request
+        s.pop("assurance_receipt", None)
+        team.checkpoint()
+    receipt = s.get("assurance_receipt", {})
+    require(s.get("assurance_request") == request and receipt.get("token") == request["token"]
+            and nonempty(receipt.get("reference")),
+            "External assurance pending. Inspect /assurance before recording a completed external review. "
+            "No delivery or additional repair.")
+
+
+def assurance_command(team, args):
+    s = team.s
+    if not args or args == ["--json"]:
+        current = f"r{repair_state(s)[0]}-security"
+        required = s["security"] or any(j.get("reply", {}).get("security") for j in s["jobs"].values()
+                                        if j["role"] == "lead")
+        rows = [review_status(key, job) for key, job in s["jobs"].items()
+                if key == current or job.get("policy_blocked") or
+                (args and (job["role"] == "security" or job.get("policy_history")))]
+        request, receipt = s.get("assurance_request"), s.get("assurance_receipt")
+        external = ("recorded" if receipt else "awaiting operator" if request else
+                    "required before delivery" if s.get("external_assurance") else "not requested")
+        if args:
+            print(json.dumps(dict(run=s["id"], defensive_required=required, reviews=rows, external=external,
+                                  request=request, receipt=receipt)))
+            return
+        print(f"HerdTeam  /  Assurance  /  {s['id']}")
+        print("  Defensive controls and regressions ·", "required" if required else "as planned")
+        print("  External assurance ·", external)
+        if request:
+            print("  Candidate ·", display_text(request["sha"]))
+            if receipt:
+                print("  Operator reference ·", display_text(receipt["reference"]))
+            else:
+                print(f"  After external approval · /assurance record {request['token']} REFERENCE")
+        for row in rows:
+            print_review(row)
+        return
+    require(args == ["require"] or (len(args) == 3 and args[0] == "record"),
+            "Use /assurance [--json | require | record TOKEN REFERENCE].")
+    rid = s["id"]
+    with locked_session(rid) as session, controls(rid, rid) as (_, data):
+        team = session.latest
+        s = team.s
+        require(s["id"] == rid and not s.get("candidate") and not s.get("cleanup_started") and not s.get("cleaned"),
+                "Choose the current unfinished run.")
+        require(not proposal(data) and not data.get("hold"), "Resolve pending steering or dispatch holds first.")
+        if args == ["require"]:
+            require("release" not in s["jobs"], "Draft already started.")
+            s["external_assurance"] = True
+            team.checkpoint()
+            print("External assurance required before delivery for this session, including follow-ups.")
+            return
+        require(assurance_pending(s), "No external review is awaiting an operator record.")
+        _, token, reference = args
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}", reference),
+                "Use a short non-sensitive review reference such as AUDIT-123.")
+        gate = f"r{repair_state(s)[0]}"
+        request = s["assurance_request"]
+        reports = verification_reports(s, gate)
+        require(token == request["token"] and gate_complete(s, gate) and reports.get("qa", {}).get("status") == "OK"
+                and not unresolved(s, gate, reports) and request == assurance_request(s, gate),
+                "Candidate or verification changed. Inspect /assurance.")
+        for name, path in team.paths(team.tree).items():
+            team.verify_tree(path, name, candidate=True)
+        clean(team.tree, request["sha"])
+        s["assurance_receipt"] = dict(token=token, reference=reference, at=int(time.time()))
+        team.checkpoint()
+        print("External approval recorded for this candidate. Use /resume to continue.")
+
+
 def policy_notice(key, job):
-    return (f"{key} · provider policy. Inspect /agents {key} and {job['name']}. "
+    return (f"{key} · provider policy. Inspect /assurance, /agents {key} and {job['name']}. "
             "Resolve the restriction before resuming. No automatic retry or fallback.")
 
 
@@ -1814,6 +1980,8 @@ class Dashboard:
             badge, tone = "CLEANUP", "1;33"
         elif exhausted:
             badge, tone = "REPAIR LIMIT", "1;31"
+        elif assurance_pending(s):
+            badge, tone = "EXTERNAL REVIEW", "1;33"
         elif s.get("waiting"):
             badge, tone = ("NEEDS OPERATOR" if any("needs operator" in v for v in s["waiting"].values())
                            else "COOLDOWN"), "1;33"
@@ -1905,6 +2073,8 @@ class Dashboard:
             add("Dispatch stopped. Use /restart to continue.", "1;33")
         elif hold == "steering":
             add("Review the proposal with /steering.", "1;33")
+        elif assurance_pending(s):
+            add(f"Next    herdteam assurance {s['id']}", "1;33")
         elif exhausted:
             command = (f"herdteam recover {s['id']} --dry-run" if packaging_retry(s) else
                        f"herdteam resume {s['id']} --repairs {max(DEFAULT_REPAIRS, used + 1)}")
@@ -3104,6 +3274,8 @@ class Team:
                      request=self.s["request"], skills=role_skills(spec, box / key), context=context,
                      result_path=str(result), expected_shape={"sha": sha, "status": "OK",
                                                                "summary": "factual summary", **schema})
+        if role == "security":
+            brief["security_scope"] = "defensive-controls"
         if role == "lead" and context.get("failure"):
             brief["expected_shape"]["repair_checks"] = ["targeted regression check"]
         if context.get("focus"):
@@ -3137,6 +3309,8 @@ class Team:
         name = f"ht-{self.s['id']}-{stem}"
         job = dict(role=role, name=name, tree=str(tree), sha=sha, start=start, result=str(result),
                    phase="prepared", brief=str(brief_path), started_at=time.time())
+        if role == "security":
+            job["security_scope"] = brief["security_scope"]
         if brief.get("environment"):
             execution = brief["environment"]
             job["environment_id"] = execution["id"]
@@ -3332,12 +3506,23 @@ class Team:
         if policy_report(report):
             require(report.get("sha") == job.get("commit", job["sha"]) and nonempty(report.get("summary")),
                     f"Invalid policy handoff at {path}. Check the candidate SHA and summary.")
-            self.mark_policy_block(job)
+            self.mark_policy_block(job, report)
         return report
 
-    def mark_policy_block(self, job):
-        if not job.get("policy_blocked"):
-            job["policy_blocked"] = True
+    def mark_policy_block(self, job, report=None):
+        changed = not job.get("policy_blocked")
+        job["policy_blocked"] = True
+        if report:
+            history = job.setdefault("policy_history", [])
+            digest = environment.digest(report)
+            if not history or history[-1]["digest"] != digest:
+                progress = review_progress(report)
+                history.append(dict(at=int(time.time()), digest=digest, summary=progress["summary"][:2000],
+                                    completed=[v[:500] for v in progress["completed"][:40]],
+                                    outstanding=[v[:500] for v in progress["outstanding"][:40]]))
+                del history[:-10]
+                changed = True
+        if changed:
             self.checkpoint()
 
     def observe_limit(self, job, record):
@@ -3724,7 +3909,7 @@ class Team:
         role = job["role"]
         status = data.get("status")
         if policy_report(data):
-            self.mark_policy_block(job)
+            self.mark_policy_block(job, data)
             raise Stop(policy_notice(key, job))
         require(data.get("blocker") != "provider_policy", f"Policy handoff requires status BLOCKED at {path}")
         if status == "BLOCKED" and role in VERIFY_ROLES and environment.classify(data) in environment.RETRY:
@@ -3775,6 +3960,11 @@ class Team:
                                 and r["exit"] == 0 for r in evidence)
                         and sorted(r["check"] for r in evidence) == sorted(required), f"Incomplete QA evidence at {path}")
         else:
+            if role == "security" and status == "OK":
+                require(data.get("outstanding_checks", []) == [] and
+                        (not job.get("security_scope") or
+                         (strings(data.get("completed_checks")) and data.get("outstanding_checks") == [])),
+                        f"{key} · incomplete defensive evidence. Inspect /assurance and finish the required checks.")
             require(data.get("findings") == [] if status == "OK" else strings(data.get("findings")),
                     f"Review status and findings disagree at {path}")
         if job.get("probe_id"):
@@ -4063,6 +4253,7 @@ class Team:
             if not failed:
                 require(gate == prefix, "Focused checks cannot authorize delivery.")
                 clean(self.tree, head)
+                check_assurance(self, gate, prepare=True)
                 self.gate("release notes")
                 context = dict(plan=plan, qa=qa, reviews=reviews, triage=s.get("triage", []))
                 if self.repositories:
@@ -4114,6 +4305,7 @@ class Team:
                 and all(r["sha"] == head and r["status"] in ("OK", "FAIL") for r in [qa, *reviews.values(), draft])
                 and verification_reports(s, gate) == dict(qa=qa, **reviews)
                 and gate_complete(s, gate) and not unresolved(s, gate, reviews), "Evidence does not match the candidate")
+        check_assurance(self, gate)
         trees = self.paths(self.tree)
         targets = self.targets(head)
         for name, tree in trees.items():
@@ -4158,6 +4350,13 @@ class Team:
                 body.append(f"- {event['gate']} · {event['id']} · {event['action']} · {event['reason']}")
                 body.extend("      " + display_text(note) for note in event["findings"])
         body.append("## Independent review")
+        if "security" in reviews:
+            body.append("Security scope covers defensive controls and regression checks only.")
+        if receipt := s.get("assurance_receipt"):
+            body.append(f"External approval recorded by operator · `{receipt['reference']}` · "
+                        f"candidate record `{receipt['token']}`.")
+        else:
+            body.append("No external security assessment is claimed.")
         if s.get("same_provider"):
             body.append("Same-provider review · separate agents. Cross-provider coverage was reduced.")
         if s.get("routing_history"):
@@ -4358,7 +4557,8 @@ def launch(args):
                  base=base, request=task, issue=args.issue, branch=branch, roles=roles, jobs={}, manual=args.approve,
                  baseline=baseline, mode=mode, routing=rules, checked=list(providers),
                  auto=auto, demo=demo, approved=[], minutes=args.minutes, parallel=args.parallel,
-                 repairs=args.repairs, security=args.security)
+                 repairs=args.repairs, security=args.security,
+                 external_assurance=getattr(args, "external_assurance", False))
     if multi:
         state["repositories"] = {name: project[0] for name, project in projects.items()}
     if preset or reserve is not None:
@@ -4656,6 +4856,8 @@ def run_status(team):
         return dispatch
     if s.get("candidate"):
         return "completed"
+    if assurance_pending(s):
+        return "blocked"
     if repair_state(s)[2]:
         return "exhausted"
     if s.get("repair_pause"):
@@ -4785,7 +4987,7 @@ class Session:
         check_runtime(runtime, s.get("auto", False), checked)
         provider_summary(roles)
         config = {key: s[key] for key in ("repo", "repositories", "routing", "manual", "auto", "demo",
-                                          "minutes", "parallel", "security") if key in s}
+                                          "minutes", "parallel", "security", "external_assurance") if key in s}
         state = dict(config, id=rid, session_id=self.id, parent_run=s["id"], request=request,
                      baseline=baseline, roles=roles, mode=mode, checked=list(checked), preset=preset, reserve=reserve,
                      issue=issue, runtime=runtime, workspace=workspace, preparing=True, base=base,
@@ -4899,8 +5101,14 @@ def status(team):
     print(preset_summary(s, read_controls(team)))
     if s.get("same_provider"):
         print("Same-provider review · separate agents")
+    if assurance_pending(s):
+        print("External assurance pending · /assurance")
     for key, why in s.get("waiting", {}).items():
-        print(key, why)
+        job = s["jobs"].get(key, {})
+        if job.get("policy_blocked") and review_status(key, job)["state"] == "awaiting validation":
+            print(key, "Replacement handoff awaits validation · /assurance · /resume")
+        else:
+            print(key, why)
     data = read_controls(team)
     print(f"Revision {s.get('revision', 0)} · {len(pending(data))} queued · "
           f"{dispatch_state(team, data) or 'no dispatch hold'}")
@@ -5209,8 +5417,11 @@ def execute_run(team, ui, repairs=None):
         if team.ui:
             team.ui.snapshot(paused=True)
         action = "restart" if read_controls(team).get("hold") == "stop" else "resume"
-        print(f"Paused. Agents may still be running. Inspect their tabs, then use herdteam {action} {team.s['id']}.",
-              file=sys.stderr)
+        if assurance_pending(team.s):
+            print(f"Waiting for external approval. Use herdteam assurance {team.s['id']}.", file=sys.stderr)
+        else:
+            print(f"Paused. Agents may still be running. Inspect their tabs, then use herdteam {action} {team.s['id']}.",
+                  file=sys.stderr)
         raise
     finally:
         if team.ui:
@@ -5367,7 +5578,9 @@ def show_agents(team, key=""):
             print("Checkout ", display_text(job["tree"]))
             print("Brief    ", display_text(job["brief"]))
             print("Result   ", display_text(job["result"]))
-            if "reply" in job:
+            if job["role"] == "security" or job.get("policy_blocked") or job.get("policy_history"):
+                print_review(review_status(job_id, job), detail=True)
+            elif "reply" in job:
                 print("Summary  ", display_text(job["reply"]["summary"]))
     for alert in team.diagnostics():
         print(display_text(alert))
@@ -5411,6 +5624,9 @@ HELP_TOPICS = {
          "Find a job ID with /agents, then try /agents r0-lead. If a report is missing, inspect the original tab. "
          "If a provider safety notice prevented completion, ask for a BLOCKED handoff with blocker provider_policy "
          "when permitted. Resolve access or scope before resuming. No check is waived."),
+        ("/assurance [ACTION]", "Inspect defensive checks and external approval.",
+         "Use /assurance to inspect completed checks and policy holds. On a paused run, /assurance require "
+         "adds an external gate for the session. After independent approval, use /assurance record TOKEN REFERENCE."),
         ("/permissions", "Find agents waiting for approval or input.",
          "Answer prompts in the original agent tab. This command grants no permissions."),
         ("/repos", "List repositories and their pinned commits.",
@@ -5523,7 +5739,7 @@ HELP_TOPICS = {
     ]),
 }
 
-WAIT_COMMANDS = {"/env", "/cache", "/recovery", "/verification", "/knowledge", "/guide", "/repairs", "/findings", "/preset", "/usage", "/providers", "/wait", "/retry", "/fallback", "/reassign", "/status", "/agents", "/permissions", "/repos", "/pause", "/stop", "/next",
+WAIT_COMMANDS = {"/assurance", "/env", "/cache", "/recovery", "/verification", "/knowledge", "/guide", "/repairs", "/findings", "/preset", "/usage", "/providers", "/wait", "/retry", "/fallback", "/reassign", "/status", "/agents", "/permissions", "/repos", "/pause", "/stop", "/next",
                  "/queue", "/queue edit", "/queue move", "/queue cancel", "/steer", "/clarify",
                  "/steering", "/apply", "/withdraw", "/help", "/back"}
 
@@ -5568,6 +5784,14 @@ def next_actions(team, waiting=False, ui=True):
         return [("/history", "Inspect retained runs and branches.")]
     if state == "cleanup":
         return [("/cleanup --dry-run", "Review interrupted cleanup before retrying.")]
+    if state == "blocked" and assurance_pending(s):
+        return [("/assurance", "Inspect the candidate awaiting external approval.")]
+    if state == "blocked" and any(j.get("policy_blocked") for j in s["jobs"].values()):
+        if any(j.get("policy_blocked") and review_status(k, j)["state"] == "awaiting validation"
+               for k, j in s["jobs"].items()):
+            return [("/assurance", "Inspect the replacement handoff."), ("/resume", "Validate it and continue.")]
+        return [("/assurance", "Inspect completed checks and outstanding requirements."),
+                ("/agents", "Check the original report before resuming.")]
     if state == "cooldown" or s.get("waiting") and state == "blocked":
         return [("/providers", "Inspect limits and affected jobs."), ("/help capacity", "Find recovery controls.")]
     if state == "blocked" and any(environment.classify(r) in environment.RETRY for r in blocked_verification(s).values()):
@@ -5668,7 +5892,9 @@ def show_help(team, query="", *, ui=False, waiting=False, intro=False):
 
 def control_command(team, cmd, arg):
     rid = team.s["id"]
-    if cmd[1:] in ENV_COMMANDS and cmd.startswith("/"):
+    if cmd == "/assurance":
+        assurance_command(team, arg.split())
+    elif cmd[1:] in ENV_COMMANDS and cmd.startswith("/"):
         values = [arg] if cmd == "/knowledge" and arg.startswith("add ") else shlex.split(arg)
         environment_command(existing(rid), cmd[1:], values, terminal_ui())
     elif cmd in ("/repairs", "/findings", "/triage", "/guide"):
@@ -6519,6 +6745,15 @@ def home():
                         flags += ["--agy-reserve", str(prompt_reserve(plan["reserve"]))]
                     provider = settings_menu("New run / Provider", [(p, p) for p in MODES],
                                              "Mixed uses the session team. Single provider overrides this run.")
+                    scope = settings_menu("New session / Security", [
+                        ("planned", "Routine checks as planned"),
+                        ("routine", "Always require defensive review"),
+                        ("external", "Defensive review and external approval")],
+                        "External approval pauses before delivery until you record a review reference.")
+                    if scope in ("routine", "external"):
+                        flags.append("--security")
+                    if scope == "external":
+                        flags.append("--external-assurance")
                     main(["run", "--provider", provider, *flags, "--", task])
             elif rows:
                 sid = rows[selected]["id"]
@@ -6611,6 +6846,12 @@ def main(argv=None):
                      help="Use sandboxed automatic review and session trust for verified agent checkouts")
     run.add_argument("--approve", action="store_true", help="Pause for human approval before each stage")
     run.add_argument("--security", action="store_true", help="Require a defensive security review")
+    run.add_argument("--external-assurance", action="store_true",
+                     help="Require operator-recorded external approval before delivery in this session")
+    assurance = cmds.add_parser("assurance", help="Show defensive checks or require and record external approval")
+    assurance.add_argument("id")
+    assurance.add_argument("values", nargs="*", metavar="ACTION")
+    assurance.add_argument("--json", action="store_true")
     run.add_argument("--parallel", type=int, choices=range(1, 6), default=3, help="Maximum simultaneous assignments")
     run.add_argument("--minutes", type=int, default=45, help="Report wait per job before pausing")
     for action in (run, demo):
@@ -6704,6 +6945,12 @@ def main(argv=None):
         sub.add_argument("--dry-run", action="store_true")
         sub.add_argument("--repo")
     args = cli.parse_args(argv)
+    if args.cmd == "assurance":
+        session = Session(args.id)
+        require(args.id in (session.id, session.ids[-1]), "Choose the current run.")
+        require(not (args.json and args.values), "Use --json only for inspection.")
+        assurance_command(session.latest, ["--json"] if args.json else args.values)
+        return
     if args.cmd in ENV_COMMANDS:
         session = Session(args.id)
         require(args.id in (session.id, session.ids[-1]), "Choose the current run.")

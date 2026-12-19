@@ -288,6 +288,7 @@ When a Codex role uses an explicit model and reasoning effort, HerdTeam checks t
 | `--auto` | Request sandboxed automatic review in both providers for a trusted project. The demo enables this by default. |
 | `--approve` | Pause at the plan, each implementation batch, QA, review and release notes. Answer in the original shell. |
 | `--security` | Always include the additional defensive review. The lead may also request it. |
+| `--external-assurance` | Require operator-recorded external approval of each candidate before delivery. Combine with `--security` to always run the defensive review too. |
 | `--minutes 60` | Set the wait for each outstanding report. Default 45 minutes. A timeout pauses the supervisor and leaves sessions running. |
 
 To change model priority or role instructions across repositories, edit the installed `team.json` or set `HERDTEAM_CONFIG` to the absolute path of a custom copy. A single role can use an explicit model ID, for example `HERDTEAM_MODEL_BACKEND=gpt-6.3-astra herdteam run "Trace and fix the retry bug"`. Use `default` to omit the flag. Use underscores for role names with hyphens. Confirm IDs with `agy models` or the Codex model picker. A run retains its selected routes across restarts unless you explicitly change them or authorize fallback.
@@ -460,11 +461,29 @@ Append `--dry-run` to `fallback` or `reassign` to preview the change. You can us
 
 The example requires cross-provider review and caps automatic transfers per run. The cap counts assignments, not monetary cost. Shared roles must be eligible for every selected repository. Under these example restrictions a cross-provider review covering `web` may have to wait. Without stricter rules, choosing a single provider or authorizing a same-provider reviewer keeps separate tabs, checkouts and mailboxes for writing, QA and review. The draft identifies reduced provider diversity.
 
+### Review scope and external approval
+
+The **New session / Security** picker offers three choices. The default lets the lead decide when an extra defensive review is required. The second always requires that review. The third also requires the operator to record independent external approval before a draft can be prepared.
+
+Routine agent reviews check documented controls, agreed requirements and regressions. Independent vulnerability discovery is outside the agent assignment. No external service is contacted. A provider hold on a required check still stops that review. The external option cannot resolve or waive the hold.
+
+| Command | What it does |
+| --- | --- |
+| `/assurance` | Shows the current defensive review, outstanding requirements, reported results and external approval state. |
+| `/agents r0-security` | Shows the detailed handoff for that job. Replace the job ID with the one in your session. |
+| `/assurance --json` | Includes earlier review rounds and saved policy observations. |
+| `/assurance require` | Adds the external approval requirement to an unfinished session before drafting. Use while the supervisor is idle. |
+| `/assurance record TOKEN REFERENCE` | Records your confirmation of a completed external approval for the displayed candidate. |
+
+In a shell use `herdteam assurance SESSION_ID` followed by the same arguments. Existing runs keep their saved review requirements. A replacement handoff marked **awaiting validation** is an agent report. Use `/resume` in the original workspace to validate the report, SHA and checkout. A valid report preserves completed QA and other reviews. An incomplete or mismatched report cannot pass. Older handoffs keep their original schema. New security jobs list `completed_checks` and `outstanding_checks` separately and cannot pass with unfinished checks.
+
+**External approval is optional when setting up the session.** Once required, it applies to follow-ups and queued runs. After all local gates clear, HerdTeam pauses before drafting and displays the exact commit or set of commits and a candidate token in `/assurance`. Compare the commits with the external assessment. Only after it has passed, run `/assurance record TOKEN AUDIT-123` with the displayed token and your own non-sensitive reference, then `/resume`. The reference appears in the draft. This is an operator attestation. HerdTeam does not independently validate the external report. Changed commits, verification evidence or triage invalidate the approval. Each new run requires a fresh record. Waiting for a record consumes no repairs.
+
 ### When a provider withholds a response
 
 An idle tab with no report can mean an interrupted turn, an unanswered prompt or a provider safety restriction. Inspect `/agents JOB` and the original tab before closing it. HerdTeam does not read terminal text. A notice visible only in the provider UI cannot be identified automatically.
 
-If access restrictions prevent a required check, ask the agent to report the unfinished check if permitted. It should write its original candidate SHA, a short safe summary, `"status": "BLOCKED"` and `"blocker": "provider_policy"`. A structured policy signal from Herdr can also put the job on hold. The dashboard shows **Policy** and `/providers --json` identifies the affected job. This leaves other providers' allowances alone.
+If access restrictions prevent a required check, inspect `/assurance` and ask the agent to report the unfinished check if permitted. It should write its original candidate SHA, a short safe summary, `"status": "BLOCKED"` and `"blocker": "provider_policy"`. A structured policy signal from Herdr can also put the job on hold. The dashboard shows **Policy** and `/providers --json` identifies the affected job. This leaves other providers' allowances alone.
 
 1. Resolve the restriction with the provider. For Codex, see [OpenAI's guidance on additional safety checks](https://help.openai.com/en/articles/20001326). If the task itself needs to change, use `/steer` to propose a permitted revision.
 2. For an unchanged task, have the original agent finish the required checks and replace the blocked handoff. Use `/resume` in the original workspace. Completed checks stay in place.
