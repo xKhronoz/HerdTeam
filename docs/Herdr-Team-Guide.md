@@ -684,7 +684,7 @@ herdteam recover a1b2c3d4
 | Session command | CLI example | Purpose |
 | --- | --- | --- |
 | `/env` | `herdteam env a1b2c3d4` | Discover manifests, runtime binaries and local container images. |
-| `/env check` | `herdteam env a1b2c3d4 check` | Verify cache contents and check Maven BOM availability. |
+| `/env check` | `herdteam env a1b2c3d4 check` | Compare host tools with agent access, inspect local images and verify caches and Maven BOMs. |
 | `/env profiles` | `herdteam env a1b2c3d4 profiles --json` | See profile fingerprints, previous successful usage and current inputs. |
 | `/cache` | `herdteam cache a1b2c3d4` | Inspect dependency counts, generations and bytes. |
 | `/cache import maven PATH` | `herdteam cache a1b2c3d4 import maven PATH1 PATH2 --repo api` | Combine trusted dependency directories into a new snapshot. |
@@ -698,9 +698,24 @@ herdteam recover a1b2c3d4
 | `/knowledge` | `herdteam knowledge a1b2c3d4` | Read discoveries from successful QA and session notes. |
 | `/knowledge add TEXT` | `herdteam knowledge a1b2c3d4 add "Use synthetic fixtures"` | Give future agents a session note. Keep secrets out of shared notes. |
 
+#### Runtime provisioning and agent checks
+
+Run `/env check` before retrying. HerdTeam probes the installed JDK, compiler and Maven outside the checkout. It checks the Java target, verifies that Maven uses the selected Java major version and records the tool paths and versions. Discovery includes standard Java and Maven home variables, SDKMAN, Homebrew and common macOS and Linux install directories. To select specific trusted installations for a recovery, run the following in the original workspace.
+
+```bash
+HERDTEAM_JAVA_HOME=/opt/jdk-21 HERDTEAM_MAVEN_HOME=/opt/apache-maven \
+  herdteam recover a1b2c3d4
+```
+
+A previous attempt may have unpacked tools under `/tmp/herdr-RUN_ID-tools`. A preview can suggest these paths without executing them. For a missing JVM toolchain, interactive recovery asks you to type `trust` before probing those tools. Only confirm installations you recognize. HerdTeam remembers the selection for this run and rechecks paths and hashes of launchers and selected version files. It never installs or downloads tools.
+
+Each relevant job receives a private launcher. Its `environment.runtime.preflight` command runs inside the agent tab and records observations for that attempt and candidate. The launcher supplies the Java and Maven homes and updates the tool search path for each command. Maven runs offline. With a single managed Maven repository, the launcher selects the job's private copy. With multiple repositories the agent must select the matching copy from the brief.
+
+**Docker access is checked separately.** If the agent reports a denial, inspect its tab and use the provider's normal approval flow if appropriate. Have the agent rerun the preflight and affected checks, finish its handoff, then use `/resume`. A missing Dockerfile image requires the exact local reference. HerdTeam can read literal tagged or digest-pinned `FROM` references and simple `ARG` defaults. It inspects local images without pulling or retagging them. Make the required image available through your approved process and repeat `/recover --dry-run`. An image recovery requires the same image ID inside the agent before it can pass. The preflight alone never satisfies a QA or review check.
+
 #### Environments and dependency storage
 
-HerdTeam scans up to five subdirectory levels in each relevant checkout. It identifies supported manifests, hashes build inputs, records tool paths and inspects compatible local Maven Docker images. Preflight reports missing host tools as advisory because agents can use a container or a separate JDK. It cannot prove every transitive dependency is available. Agents report missing dependencies separately from test failures. Execution profiles and successful usage are saved with the run. The next request in the session can recognize an unchanged profile. Operator notes are stored in the session controls.
+HerdTeam scans up to five subdirectory levels in each relevant checkout. It identifies supported manifests, hashes build inputs, records tool paths and inspects local Dockerfile base images. Preflight reports missing host tools as advisory because agents can use a container or a separate JDK. It cannot prove every transitive dependency is available. Agents report missing dependencies separately from test failures. Execution profiles and successful usage are saved with the run. The next request in the session can recognize an unchanged profile. Operator notes are stored in the session controls.
 
 Dependency snapshots live in `$HERDTEAM_HOME/cache/projects`, under the state directory by default. Scope includes the repository path, Git identity and configuration fingerprint, OS, architecture and package manager. Reusing the same trusted checkout allows separate sessions to share its snapshots. Use separate state directories for different trust or package source boundaries. A new import replaces the active selection. Supply all required roots in one command. Conflicting payloads and symlinks are rejected. SHA-256 manifests detect changes after import. Local metadata and checksums do not authenticate a publisher, so import only trusted sources.
 
@@ -732,6 +747,8 @@ Edit the optional `recovery` section in the installed `team.json`. These are the
 ```
 
 Limits apply per logical job, including across restarts. Set `enabled` to false for manual retries only. Dependency and restricted-network failures share a budget and require existing managed inputs. Runtime and environment failures share another. A suspected flaky test needs an explicit blocked handoff and has its own diagnostic budget. A confirmed failed test stays failed. Automatic retries observe the backoff. No retry changes provider permissions or authorizes network access.
+
+For missing dependencies or runtimes, unchanged inputs hold the retry. A transient environment failure allows one diagnostic attempt on the same inputs, subject to the configured budget. A blocked JVM job from an older installation may have exhausted its positive environment budget before it had a job launcher. In that case, an explicit `/recover` can use one additional attempt per job with a newly validated toolchain. This exception never runs automatically, never resets the existing counters and requires a successful agent runtime preflight. Setting the environment budget to zero disables it.
 
 The verification register distinguishes agent reports from supervisor checks. A previous QA summary can explain how to run a build. It cannot authorize delivery. Focused QA receives targeted checks. Full QA retains every required check. Matching supervisor whitespace evidence can be shared within the active process. The supervisor repeats the final Git check before producing a draft.
 

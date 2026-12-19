@@ -53,6 +53,25 @@ def settings(config):
     return values
 
 
+def blocked_rows(report):
+    rows = report.get("results")
+    return [r for r in rows if isinstance(r, dict) and r.get("status", "BLOCKED") == "BLOCKED"] if isinstance(rows, list) else []
+
+
+def blocker_text(report):
+    return " ".join([str(report.get("summary", "")), *[str(r.get("evidence", "")) for r in blocked_rows(report)]])
+
+
+def jvm_blocked(report):
+    return bool(re.search(r"\b(?:java|maven|mvn|jdk|javac)\b", blocker_text(report), re.I))
+
+
+def docker_denied(report):
+    text = blocker_text(report)
+    return bool(re.search(r"docker.{0,65}(?:permission denied|access denied|socket denied|access is denied)|"
+                          r"(?:permission denied|access denied).{0,65}docker", text, re.I))
+
+
 def classify(report):
     status = report.get("status")
     if status == "OK":
@@ -66,10 +85,23 @@ def classify(report):
             return kind
     if status == "FAIL":
         return "TEST_FAILURE" if label == "TEST_FAILURE" else "CODE_DEFECT"
+    flags = {r.get("failure_category") for r in blocked_rows(report) if isinstance(r.get("failure_category"), str)}
+    for flag in ("PROVIDER_POLICY", "PERMISSION_REQUIRED", "PROVIDER_QUOTA"):
+        if flag in flags:
+            return flag
     if label in CATEGORIES:
         return label
+    if "RUNTIME_MISSING" in flags:
+        return "RUNTIME_MISSING"
+    if docker_denied(report):
+        return "PERMISSION_REQUIRED"
+    for kind in ("DEPENDENCY_MISSING", "NETWORK_RESTRICTED", "ENVIRONMENT_FAILURE", "FLAKY_TEST"):
+        if kind in flags:
+            return kind
+    if image_blocked(report):
+        return "DEPENDENCY_MISSING"
     patterns = (("DEPENDENCY_MISSING", r"(?:missing|absent|cannot resolve|unavailable).{0,80}(?:dependenc|bom|artifact|maven plugin)|(?:bom|dependenc|artifact|maven plugin).{0,70}(?:missing|absent|not cached|unavailable|not found)"),
-                ("RUNTIME_MISSING", r"(?:java|jdk|mvn|maven|docker|node|python).{0,30}(?:not installed|command not found|runtime missing)"),
+                ("RUNTIME_MISSING", r"(?:java|jdk|mvn|maven|docker|node|python).{0,30}(?:not installed|command not found|runtime missing|unavailable|absent)"),
                 ("ENVIRONMENT_FAILURE", r"docker daemon|cannot connect to docker|no space left on device"),
                 ("NETWORK_RESTRICTED", r"network is unreachable|network restricted|network access denied"))
     return next((kind for kind, pattern in patterns if re.search(pattern, text)), "UNKNOWN")
@@ -164,7 +196,7 @@ class Store:
         directory(self.path)
         lock = self.path / "cache.lock"
         check(not lock.is_symlink(), "Unsafe cache lock")
-        with lock.open("a") as stream:
+        with lock.open("r" if lock.exists() else "a") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
             yield
 
@@ -317,6 +349,29 @@ def local_image(tag):
     return None
 
 
+def base_images(dockerfile):
+    """Resolve literal FROM tags and simple ARG defaults without evaluating a build."""
+    defaults = {}
+    tags = []
+    for line in dockerfile.splitlines():
+        arg = re.fullmatch(r"\s*ARG\s+(\w+)=(\S+)\s*", line, re.I)
+        if arg:
+            defaults[arg[1]] = arg[2]
+        source = re.match(r"\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", line, re.I)
+        if not source:
+            continue
+        ref = source[1]
+        variable = re.fullmatch(r"\$(?:\{(\w+)\}|(\w+))", ref)
+        if variable:
+            ref = defaults.get(variable[1] or variable[2], "")
+        if (ref not in tags and len(ref) <= 256 and
+                re.fullmatch(r"[a-z0-9][a-z0-9./_-]*(?::[\w.-]+(?:@sha256:[0-9a-f]{64})?|@sha256:[0-9a-f]{64})", ref)):
+            tags.append(ref)
+        if len(tags) == 12:
+            break
+    return tags
+
+
 def profiles(paths):
     output, images = [], {}
     for name, repo in paths.items():
@@ -343,12 +398,15 @@ def profiles(paths):
                 info.update(offline_verify=["mvn", "-B", "-o", "-ntp", "-Dsun.net.httpserver.nodelay=true",
                                             "-Dmaven.repo.local=/work/repository", "clean", "verify"])
             if "Dockerfile" in inputs:
-                match = MAVEN_IMAGE.search((parent / "Dockerfile").read_text(errors="replace"))
-                if match:
-                    tag = match[0]
+                tags = base_images((parent / "Dockerfile").read_text(errors="replace"))
+                for tag in tags:
                     if tag not in images:
-                        images[tag] = local_image(tag)
-                    info.update(image=tag, image_id=images[tag])
+                        images[tag] = local_image(tag) if len(images) < 24 else None
+                info["base_images"] = {tag: images[tag] for tag in tags}
+                for tag in tags:
+                    if MAVEN_IMAGE.fullmatch(tag):
+                        info.update(image=tag, image_id=images[tag])
+                        break
             info["fingerprint"] = digest(info)
             output.append(info)
     return output
@@ -421,18 +479,40 @@ def inspect(team, config, sha=None, *, verify=False, target=None, paths=None, or
                         if pom not in files:
                             issues.append(f"Missing Maven BOM {pom}")
     for p in plans:
-        if p.get("image") and not p.get("image_id"):
-            issues.append(f"Local image unavailable or unconfirmed · {p['image']}")
-        if not p.get("image_id"):
-            issues.extend(f"Host tool not found · {name}" for name, binary in p["binaries"].items() if not binary)
+        for tag, identity in p.get("base_images", {}).items():
+            if not identity:
+                issues.append(f"Local image unavailable or unconfirmed · {tag}")
+        issues.extend(f"Host tool not found · {name}" for name, binary in p["binaries"].items() if not binary)
     hints, observations = history(team.s, sha)
     return dict(profiles=plans, issues=sorted(set(issues)), caches=caches, copies=copies,
                 suggestions=hints, observations=observations, sha=sha, checked_at=int(time.time()))
 
 
+def image_blocked(report):
+    return bool(re.search(r"\b(?:image|tag)\b.{0,60}(?:unavailable|absent|missing|not found)|"
+                          r"(?:missing|unavailable).{0,40}\b(?:image|tag)\b", blocker_text(report), re.I))
+
+
+def required_images(report, info):
+    if not image_blocked(report):
+        return {}
+    text = blocker_text(report)
+    images = {tag: value for p in info["profiles"] for tag, value in p.get("base_images", {}).items()}
+    return {tag: value for tag, value in images.items()
+            if re.search(r"(?<![\w./:-])" + re.escape(tag) + r"(?![\w.@-])", text)}
+
+
 def check_recovery(report, info):
     category = classify(report)
     check(category in RETRY, f"{category} requires inspection. Automatic environment recovery is unavailable.")
+    text = blocker_text(report)
+    if image_blocked(report):
+        images = required_images(report, info)
+        check(images, "Confirm the exact Dockerfile image locally. Inspect /env check.")
+        for tag in images:
+            check(images[tag], f"Required local image unconfirmed · {tag}. Make it available before /recover.")
+        if category == "DEPENDENCY_MISSING" and not re.search(r"\bboms?\b|\bartifacts?\b|\bdependenc(?:y|ies)\b", text, re.I):
+            return category
     if category in ("DEPENDENCY_MISSING", "NETWORK_RESTRICTED"):
         active = {c["manager"] for c in info["caches"] if not c["generations"][0]["expired"]}
         needed = {tool for tool, pattern in (("maven", r"maven|\bbom|\bmvn"), ("gradle", "gradle"),
@@ -443,16 +523,13 @@ def check_recovery(report, info):
             check(not any(issue.startswith("Missing Maven BOM") for issue in info["issues"]),
                   "The imported Maven cache still lacks required BOMs.")
     if category == "RUNTIME_MISSING":
-        check(info["profiles"] and not any(i.startswith("Host tool") for i in info["issues"]),
-              "Required runtime unavailable. Inspect /env check.")
+        runtime = info.get("runtime", {})
+        if runtime.get("required") and jvm_blocked(report):
+            check(runtime.get("status") == "ok", "Validate the JDK and Maven first. Inspect /env check.")
+        else:
+            check(info["profiles"] and not any(i.startswith("Host tool") for i in info["issues"]),
+                  "Required runtime unavailable. Inspect /env check.")
     return category
-
-
-def retry_budget(events, key, category, config):
-    bucket = RETRY[category]
-    previous = [event for event in events if event["job"] == key and event["budget"] == bucket]
-    check(len(previous) < config[bucket], f"{key} exhausted its {bucket} budget. Inspect /recovery.")
-    return bucket, len(previous) + 1
 
 
 def register(state):

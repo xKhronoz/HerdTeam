@@ -229,6 +229,8 @@ herdteam recover RUN_ID
 
 Recovery retries eligible QA or review work on the same commits. It preserves the original handoff and uses a separate retry budget. A successful earlier QA report can suggest local Maven inputs. Confirm only directories you trust. No downloads, manual report edits or increased repair total are required for a complete local cache.
 
+For Java projects, `/env check` shows the supervisor’s JDK and Maven versions alongside the agent’s own runtime and Docker access. If a required Dockerfile image is missing, make that exact image available locally and preview recovery again. HerdTeam leaves the retry budget untouched while it waits. A cached builder or an alternate runtime cannot verify a missing production image.
+
 Use `/help environment` in the supervisor. The [environment and recovery guide](docs/Herdr-Team-Guide.md#recover-a-blocked-verification) covers cache import, evidence reuse, retry budgets, prerequisites and cleanup.
 
 ### Keep repairs focused

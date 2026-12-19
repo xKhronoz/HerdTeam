@@ -16,7 +16,7 @@ class Installation(unittest.TestCase):
         self.home = Path(temp.name)
         self.source = self.home / "project with spaces"
         self.source.mkdir()
-        for name in ["install.sh", "herdteam", "herd_environment.py", "team.json"]:
+        for name in ["install.sh", "herdteam", "herd_environment.py", "herd_runtime.py", "team.json"]:
             shutil.copy2(ROOT / name, self.source / name)
         shutil.copytree(ROOT / "skills", self.source / "skills")
         self.prefix = self.home / "custom prefix"
