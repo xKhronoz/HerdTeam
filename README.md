@@ -135,6 +135,12 @@ herdteam run --security --approve --parallel 2 "Add project-level roles"
 
 The supervisor stays in the original shell. Use the tab ending in `-lead` for design decisions. Running `herdteam run` without a prompt lets you discuss the request there first.
 
+### Review scope
+
+Use `--security` to require a defensive review of documented controls and regression tests. Otherwise the lead can request it. Routine reviews exclude independent vulnerability discovery. Use `/assurance` to inspect results, outstanding requirements and provider holds.
+
+For a project that requires separate external approval, start with `herdteam run --security --external-assurance "Add project-level roles"`. This pauses before delivery until an operator records the approval for those commits. [Review scope and external approval](docs/Herdr-Team-Guide.md#review-scope-and-external-approval) covers existing runs and follow-ups.
+
 ### Work across repositories
 
 In a parent folder containing independent Git checkouts such as `backend/`, `frontend/` and `workers/`, run one task across the project. Each example starts a separate run.

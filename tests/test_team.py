@@ -120,6 +120,8 @@ class SimulatedAgents:
             reply.update(title="Greet by name", body="New greeting")
         else:
             reply.update(findings=[])
+        if role == "security":
+            reply.update(completed_checks=["Documented controls verified"], outstanding_checks=[])
         ht.save(Path(brief["result_path"]), reply)
         return {"agent": {"state": "working"}}
 

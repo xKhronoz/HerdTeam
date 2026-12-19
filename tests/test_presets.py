@@ -198,10 +198,11 @@ class PresetTests(WorkflowFixture):
         frame = ht.home_frame(ht.session_rows(), 0, "", None, False, 80, 24)
         self.assertIn("P Preset · quality · AGY reserve 24%", frame)
         with patch.object(ht, "home_key", side_effect=["n", "q"]), patch.object(ht, "main") as run, \
-                patch.object(ht, "settings_menu", side_effect=["economy", "mixed"]), \
+                patch.object(ht, "settings_menu", side_effect=["economy", "mixed", "external"]), \
                 patch("builtins.input", side_effect=["task", "18"]):
             ht.home()
-        run.assert_called_once_with(["run", "--provider", "mixed", "--preset", "economy", "--agy-reserve", "18", "--", "task"])
+        run.assert_called_once_with(["run", "--provider", "mixed", "--preset", "economy", "--agy-reserve", "18",
+                                     "--security", "--external-assurance", "--", "task"])
 
     def test_config_threshold_and_disabled_override(self):
         path = self.base / "custom.json"

@@ -163,7 +163,7 @@ class TeamEditorTests(WorkflowFixture):
     def test_builtin_default_preselected_by_home_and_listed(self):
         self.edit(["default", "quality", BACK], ["edit", "save"])
         with patch.object(ht, "home_key", side_effect=["n", "q"]), patch.object(ht, "main") as run, \
-                patch.object(ht, "settings_menu", side_effect=["quality", "mixed"]) as menu, \
+                patch.object(ht, "settings_menu", side_effect=["quality", "mixed", "planned"]) as menu, \
                 patch("builtins.input", side_effect=["task", ""]):
             ht.home()
         self.assertEqual(menu.call_args_list[0].kwargs["initial"], "quality")
