@@ -218,6 +218,7 @@ class BuildKitRecoveryTests(WorkflowFixture):
         subprocess.run(info["buildkit_prefix"] + " sh -c 'docker build -f smoke -'", shell=True,
                        check=True, capture_output=True)
         self.assertEqual(self.log.read_text().count("BUILDKIT_CACHE_MOUNT_NS=" + namespace), 2)
+        self.assertEqual(self.log.read_text().count("BUILDKIT_SANDBOX_HOSTNAME=" + namespace), 2)
         with self.assertRaisesRegex(ht.Stop, "exact local images"):
             ht.main(["resume", self.sid])
         agent = dict(os.environ, PATH=str(self.cli.parent) + ":" + os.defpath, DOCKER_CONTEXT="default",

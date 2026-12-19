@@ -313,7 +313,10 @@ def launcher(location, plan, cli):
         script.write("cli=" + shlex.quote(cli) + "\n")
         script.write('if [ "$1" = build ]; then\n  shift\n')
         script.write('  unset BUILDX_BUILDER BUILDKIT_HOST\n')
-        script.write('  DOCKER_BUILDKIT=1 "$cli" build --build-arg BUILDKIT_CACHE_MOUNT_NS=' + namespace + ' "$@"\n')
+        # A cache mount namespace alone does not invalidate an existing RUN layer.
+        # Scope the build sandbox to this snapshot too. Keep the seeded mount intact.
+        script.write('  DOCKER_BUILDKIT=1 "$cli" build --build-arg BUILDKIT_CACHE_MOUNT_NS=' + namespace
+                     + ' --build-arg BUILDKIT_SANDBOX_HOSTNAME=' + namespace + ' "$@"\n')
         script.write("  printf '%s\\n' " + namespace + " > " + shlex.quote(str(location / "built")) + "\n")
         script.write('  for arg do case "$arg" in --target|--target=*) exit 0 ;; esac; done\n')
         script.write("  printf '%s\\n' " + namespace + " > " + shlex.quote(str(location / "final-build")) + "\n")
