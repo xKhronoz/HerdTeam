@@ -233,6 +233,8 @@ If QA needs a missing Dockerfile image, `/recover` can pull it for you. Check th
 
 If offline Maven passes but a Docker build reports missing dependencies, preview `/recover --dry-run`. For a supported BuildKit cache, type `buildkit` during `/recover` to copy the verified Maven files into a separate cache for the production and smoke builds. If downloads are needed, review the exact list and type `setup` instead. [BuildKit recovery](docs/Herdr-Team-Guide.md#recover-a-buildkit-maven-cache) also covers jobs with no regular dependency retries left.
 
+If a non-root image user cannot read cached JARs, check `/recovery` before raising the repair limit. [Recover unreadable runtime JARs](docs/Herdr-Team-Guide.md#recover-unreadable-runtime-jars) explains the one-time offline retry for affected older jobs and the permission checks for new builds.
+
 Approved tool paths apply to agent commands for this run only. Use `/env check` to compare supervisor and agent access. If Docker is unreachable or setup fails, the retry remains available.
 
 Use `/help environment` in the supervisor. The [environment and recovery guide](docs/Herdr-Team-Guide.md#recover-a-blocked-verification) covers cache import, evidence reuse, retry budgets, prerequisites and cleanup.
