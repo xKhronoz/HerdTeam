@@ -1,4 +1,13 @@
 {
+  "recovery": {
+    "enabled": true,
+    "environment_retries": 2,
+    "dependency_retries": 2,
+    "flaky_test_retries": 1,
+    "retry_backoff_seconds": 15,
+    "cache_max_mb": 2048,
+    "cache_days": 30
+  },
   "models": {
     "astra": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
     "sol": ["gpt-6.2-sol", "gpt-6.3-astra"],

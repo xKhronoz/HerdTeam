@@ -216,6 +216,21 @@ herdteam run --auto --approve "Add a regression test and fix the date filter"
 
 Use `--auto` only with repositories you trust. HerdTeam requests session-only trust for each agent's verified checkout in Codex and Antigravity. Sign-in, provider policies and sensitive operations can still require attention. The supervisor and `herdteam status RUN_ID` identify blocked tabs and show the reason when Herdr reports it. See [automatic review](docs/Herdr-Team-Guide.md#automatic-review) for details.
 
+### Recover a blocked verification
+
+If a build stopped before compilation, inspect the environment before raising the repair limit. In the original Herdr workspace, substitute the current run ID.
+
+```bash
+herdteam recovery RUN_ID
+herdteam env RUN_ID check
+herdteam recover RUN_ID --dry-run
+herdteam recover RUN_ID
+```
+
+Recovery retries eligible QA or review work on the same commits. It preserves the original handoff and uses a separate retry budget. A successful earlier QA report can suggest local Maven inputs. Confirm only directories you trust. No downloads, manual report edits or increased repair total are required for a complete local cache.
+
+Use `/help environment` in the supervisor. The [environment and recovery guide](docs/Herdr-Team-Guide.md#recover-a-blocked-verification) covers cache import, evidence reuse, retry budgets, prerequisites and cleanup.
+
 ### Keep repairs focused
 
 Use `/help repair` in a session. Inspect the trend with `/repairs` and the outstanding checks with `/findings`. Send an instruction such as `/guide Add a boundary test for each reported failure` to the next repair lead. Your existing commits and original requirements stay in place.
