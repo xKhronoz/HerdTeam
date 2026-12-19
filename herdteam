@@ -2116,29 +2116,144 @@ def agent_capabilities(job, report=None):
     return result
 
 
+def recovery_setup(team, key, report, info, config):
+    """Preview only. A report can identify a blocker, never supply a pull argument."""
+    category = environment.classify(report)
+    images = environment.required_images(report, info)
+    missing = sorted(tag for tag, image in images.items() if not image)
+    required = category == "RUNTIME_MISSING" and environment.jvm_blocked(report)
+    tools = info["runtime"]["suggestions"] if required or images else {}
+    setup = dict(pulls=[], tools=tools, required=required)
+    if category != "DEPENDENCY_MISSING" or not images:
+        return setup
+    budget = environment.RETRY[category]
+    used = sum(e["job"] == key and e["budget"] == budget for e in team.s.get("recoveries", []))
+    if used >= config[budget]:
+        setup["hold"] = f"{key} exhausted its {budget} budget. Inspect /recovery."
+        return setup
+    if not missing:
+        return setup
+    # Profiles can include ignored build files. Only committed FROM references are eligible.
+    paths = team.paths(team.tree)
+    pinned_tags = set()
+    for plan in info["profiles"]:
+        tags = set(plan.get("base_images", {})).intersection(missing)
+        if not tags:
+            continue
+        repo = plan["repository"]
+        name = (Path(plan["directory"]) / "Dockerfile").as_posix()
+        sha = revision(info["sha"], repo)
+        try:
+            pinned = git(paths[repo], "cat-file", "blob", f"{sha}:{name}")
+        except (Stop, UnicodeError):
+            continue
+        pinned_tags.update(tags.intersection(environment.base_images(pinned)))
+    if pinned_tags != set(missing):
+        setup["hold"] = "Missing image is not pinned in a committed Dockerfile. Inspect /env check."
+        return setup
+    try:
+        setup["pulls"] = missing
+        target = environment.pull_target()
+        setup["target"] = target
+        for tag in missing:
+            if environment.inspect_for_pull(target, tag):
+                setup["hold"] = "Docker image availability changed. Preview recovery again."
+                break
+    except ValueError as error:
+        setup["hold"] = f"{', '.join(missing)} · {error}"
+    return setup
+
+
+def show_setup(setup):
+    if setup["pulls"]:
+        print("  Docker image download · one-time registry access from the supervisor")
+        if setup.get("target"):
+            print("    " + display_text(setup["target"][1]))
+        for tag in setup["pulls"]:
+            print("    " + display_text(tag))
+    if setup["tools"]:
+        print("  Validate and use these local tools for this run only")
+        for kind, item in setup["tools"].items():
+            print(f"    {kind.upper()}_HOME = {display_text(item['home'])}")
+
+
+def approve_setup(team, key, report, info, config, setup):
+    pulls, tools = setup["pulls"], setup["tools"]
+    if setup.get("hold"):
+        raise Stop(f"{setup['hold']} No retry consumed.")
+    if not pulls and not tools:
+        return info, None, {}
+    if not sys.stdin.isatty():
+        require(not pulls and not setup["required"],
+                "Run /recover interactively to approve setup. No retry consumed.")
+        return info, None, {}
+    print(f"Recovery setup · {key} · {team.s['id']}")
+    show_setup(setup)
+    if pulls:
+        options = {"setup": "approve both"} if tools else {}
+        options["pull"] = "download images only"
+    else:
+        options = {"trust": "approve these tools"}
+        if not setup["required"]:
+            options["skip"] = "continue without these tools"
+    prompt = " · ".join(f"{word} to {action}" for word, action in options.items())
+    try:
+        answer = input(prompt + " · Enter cancels > ").strip()
+    except EOFError:
+        answer = ""
+    require(answer in options, "Cancelled. No retry consumed.")
+    job = team.s["jobs"][key]
+
+    def recheck():
+        check_controls(team)
+        require(not read_controls(team).get("transfers", {}).get(team.s["id"], {}).get(key), "Transfer pending.")
+        clean(team.tree, job["sha"])
+        require(read(Path(job["result"])) == report, "Handoff changed. Resume to collect it.")
+
+    trusted, downloaded, selection = None, {}, None
+    if answer in ("setup", "trust"):
+        recheck()
+        trusted = {**team.s.get("trusted_runtime", {}), **tools}
+        info = inspect_environment(team, config, job["sha"], trusted=trusted, verify=True)
+        selection = info["runtime"]["selection"]
+        require(info["runtime"]["status"] == "ok" and all(selection.get(k) == v for k, v in tools.items()),
+                "The selected tools changed or failed validation. No retry consumed.")
+    for tag in pulls:
+        recheck()
+        print("  Checking and pulling " + tag, flush=True)
+        try:
+            downloaded[tag] = environment.pull_approved_image(setup["target"], tag)
+        except ValueError as error:
+            raise Stop(f"{error} No retry consumed.") from error
+    if pulls:
+        info = inspect_environment(team, config, job["sha"], trusted=trusted, verify=True)
+        require(downloaded.items() <= environment.required_images(report, info).items(),
+                "Docker image changed after setup. No retry consumed.")
+        if trusted:
+            require(info["runtime"]["selection"] == selection and info["runtime"]["status"] == "ok",
+                    "The selected tools changed during setup. No retry consumed.")
+    return info, trusted, downloaded
+
+
 def recovery_inputs(team, key, report, config, automatic, dry):
     job = team.s["jobs"][key]
     category = environment.classify(report)
     info = inspect_environment(team, config, job["sha"], verify=True)
-    rt = info["runtime"]
     agent = agent_capabilities(job, report)
     denied = agent["docker"] == "denied"
     if ((denied or agent["runtime"] == "denied")
             and (automatic or category != "RUNTIME_MISSING" or not environment.jvm_blocked(report))):
         raise Stop(f"{key} · agent access denied. Inspect /env check and request normal approval in its tab.")
-    trusted = None
-    if (rt["suggestions"] and rt["status"] != "ok" and not automatic and not dry
-            and category == "RUNTIME_MISSING" and environment.jvm_blocked(report)):
-        print("Found local tools for this run. Only trust installations you recognize.")
-        for kind, item in rt["suggestions"].items():
-            print("  " + kind + " · " + display_text(item["home"]))
-        require(sys.stdin.isatty(), "Set HERDTEAM_JAVA_HOME and HERDTEAM_MAVEN_HOME to trusted locations.")
-        require(input("Type trust to validate and use these tools for this run > ").strip() == "trust",
-                "Cancelled. No retry consumed.")
-        trusted = {**team.s.get("trusted_runtime", {}), **rt["suggestions"]}
-        info = inspect_environment(team, config, job["sha"], trusted=trusted, verify=True)
-        require(info["runtime"]["status"] == "ok", "The selected tools failed validation. No retry consumed.")
-    return info, agent, trusted
+    setup = {} if automatic else recovery_setup(team, key, report, info, config)
+    if dry or automatic:
+        return info, agent, None, setup
+    info, trusted, pulls = approve_setup(team, key, report, info, config, setup)
+    return info, agent, trusted, dict(pulls=pulls, trusted=sorted(setup["tools"]) if trusted else [])
+
+
+def runtime_recovery(event):
+    return event.get("runtime_id") and (event["category"] == "RUNTIME_MISSING"
+                                        or event.get("setup", {}).get("trusted"))
 
 
 def recovery_plan(team, key, report, info, config, automatic):
@@ -2316,7 +2431,7 @@ def prepare_environment(team, key, role, brief, tree, target, box):
                 require(previous["images"].items() <= current.items(), "Required local image changed before dispatch.")
             elif previous["category"] in ("DEPENDENCY_MISSING", "NETWORK_RESTRICTED"):
                 require(execution["copies"], "Reimport the missing cache before retrying verification.")
-            if previous["category"] == "RUNTIME_MISSING" and previous.get("runtime_id"):
+            if runtime_recovery(previous):
                 require(previous["runtime_id"] == environment.digest(info["runtime"]["selection"]),
                         "Required toolchain changed before dispatch. Restore it and resume.")
         brief["instructions"] += (
@@ -2362,9 +2477,11 @@ def recover_job(team, key, report, *, automatic=False, dry=False):
     clean(team.tree, sha)
     for name, tree in team.paths(team.tree).items():
         team.verify_tree(tree, name, candidate=True)
-    info, agent, trusted = recovery_inputs(team, key, report, config, automatic, dry)
+    required = job.get("required_checks") or read(Path(job["brief"]))["context"].get("plan", {}).get("checks", [])
+    require(required, "Missing verification plan. Inspect the original job before retrying.")
+    info, agent, trusted, setup = recovery_inputs(team, key, report, config, automatic, dry)
     if dry:
-        output = dict(job=key, sha=sha, category=category, agent=agent, runtime=info["runtime"],
+        output = dict(job=key, sha=sha, category=category, agent=agent, runtime=info["runtime"], setup=setup,
                       images=environment.required_images(report, info),
                       suggestions=info["suggestions"], issues=info["issues"], caches=info["caches"])
         try:
@@ -2372,7 +2489,7 @@ def recover_job(team, key, report, *, automatic=False, dry=False):
             plan = recovery_plan(team, key, report, info, config, automatic)
             output.update(next_attempt=plan["attempt"], limit=plan["limit"], budget=plan["budget"])
         except (Stop, ValueError) as error:
-            output["hold"] = str(error)
+            output["hold"] = setup.get("hold", str(error))
         return output
     images = environment.required_images(report, info)
     if (category in ("DEPENDENCY_MISSING", "NETWORK_RESTRICTED") and not environment.image_blocked(report)
@@ -2403,9 +2520,7 @@ def recover_job(team, key, report, *, automatic=False, dry=False):
     check_controls(team)
     clean(team.tree, sha)
     require(read(Path(job["result"])) == report, "Handoff changed. Resume to collect it.")
-    required = job.get("required_checks") or read(Path(job["brief"]))["context"].get("plan", {}).get("checks", [])
-    require(required, "Missing verification plan. Inspect the original job before retrying.")
-    event = dict(job=key, category=category, **plan, previous_agent=agent, images=images,
+    event = dict(job=key, category=category, **plan, previous_agent=agent, images=images, setup=setup,
                  sha=sha, required=required, previous_result=job["result"], at=int(time.time()),
                  automatic=automatic, cache_digests=[c["generations"][0]["digest"] for c in info["caches"]])
     with controls(s["id"], s["id"]) as (_, data):
@@ -2552,8 +2667,9 @@ def print_environment(name, output):
             line("Supervisor toolchain", runtime["status"], *[f"{k} {v}" for k, v in runtime["versions"].items()])
             for kind, item in runtime["selection"].items():
                 line(kind.upper() + "_HOME", item["home"])
-            for kind, item in runtime["suggestions"].items():
-                line("Available for trust", kind, item["home"])
+            if name == "env":
+                for kind, item in runtime["suggestions"].items():
+                    line("Available for trust", kind, item["home"])
     for key, agent in output.get("agents", {}).items() if isinstance(output, dict) else ():
         line(key, "agent runtime " + agent["runtime"], "agent Docker " + agent["docker"])
     if name == "env":
@@ -2581,7 +2697,13 @@ def print_environment(name, output):
         line("Retry limits", *(f"{k} {v}" for k, v in output["limits"].items() if k.endswith("retries")))
     elif name == "recover":
         line(output["job"], output["category"], "agent Docker " + output["agent"]["docker"])
-        if output.get("hold"):
+        setup = output["setup"]
+        show_setup(setup)
+        if setup.get("hold"):
+            line(setup["hold"])
+        elif setup["pulls"] or setup["tools"]:
+            line("Use /recover to review and approve setup. This preview makes no changes.")
+        elif output.get("hold"):
             line(output["hold"])
         else:
             line("retry", output["next_attempt"], "of", output["limit"])
@@ -3450,7 +3572,7 @@ class Team:
             job["agent_preflight"] = agent_capabilities(job, data)
             if status == "OK" and role in VERIFY_ROLES:
                 previous = next((e for e in reversed(self.s.get("recoveries", [])) if e["job"] == key), {})
-                if previous.get("category") == "RUNTIME_MISSING" and previous.get("runtime_id"):
+                if runtime_recovery(previous):
                     require(job["agent_preflight"]["runtime"] == "ok",
                             f"{key} · run the assigned runtime preflight in the agent tab before resuming.")
                 if previous.get("images"):
@@ -5123,7 +5245,7 @@ HELP_TOPICS = {
         ("/cache [ACTION]", "Manage project dependencies and storage.",
          "Use /cache verify, /cache import maven PATH, /cache prune or /cache clean. Cleanup needs confirmation."),
         ("/recover [JOB]", "Retry blocked checks without spending a repair.",
-         "Preview with /recover --dry-run. Confirm only trusted tools and caches. Unchanged blockers hold the retry."),
+         "Use /recover --dry-run to preview exact image downloads and tool paths. Setup needs your approval."),
         ("/recovery", "See failure categories and remaining retries.",
          "Environment budgets are separate from code repairs. Provider and operator holds stay in effect."),
         ("/verification [maven]", "List results or run offline Maven verification.",

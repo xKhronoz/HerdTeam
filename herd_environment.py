@@ -335,9 +335,9 @@ def pom_info(file):
 
 def local_image(tag):
     """Query a local image only. Never pull or execute project commands during discovery."""
-    if not shutil.which("docker") or os.getenv("DOCKER_HOST", "unix://").split(":")[0] != "unix":
+    if not shutil.which("docker") or not (os.getenv("DOCKER_HOST") or "unix://").startswith("unix://"):
         return None
-    if os.getenv("DOCKER_CONTEXT", "default") not in ("default", "desktop-linux", "colima", "orbstack"):
+    if (os.getenv("DOCKER_CONTEXT") or "default") not in ("default", "desktop-linux", "colima", "orbstack"):
         return None
     try:
         p = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag], timeout=4,
@@ -347,6 +347,62 @@ def local_image(tag):
     except (OSError, subprocess.TimeoutExpired):
         pass
     return None
+
+
+def docker_command(cli, *args, timeout=6):
+    """Use argv only. Never run project scripts or pass registry output back to a prompt."""
+    try:
+        with tempfile.TemporaryDirectory() as cwd:
+            return subprocess.run([cli, *args], cwd=cwd, timeout=timeout, capture_output=True,
+                                  text=True, errors="replace", stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("Docker unavailable or timed out. Check Docker Desktop and retry.") from exc
+
+
+def pull_target():
+    """Pin the same local engine for the preview, pull and subsequent inspection."""
+    cli = shutil.which("docker")
+    check(cli and Path(cli).is_absolute(), "Docker CLI unavailable. Check PATH.")
+    cli = str(Path(cli).resolve())
+    context = os.getenv("DOCKER_CONTEXT")
+    check(context in (None, "", "default", "desktop-linux", "colima", "orbstack"),
+          "Use a supported local Docker context for image setup.")
+    host = os.getenv("DOCKER_HOST") if not context else None
+    if not host:
+        result = docker_command(cli, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+        check(not result.returncode, "Cannot inspect the Docker context. Check Docker Desktop.")
+        host = result.stdout.strip()
+    check(host.startswith("unix:///") and host.isprintable(), "Image setup requires a local Docker socket.")
+    return cli, host
+
+
+def inspect_for_pull(target, tag):
+    cli, host = target
+    result = docker_command(cli, "--host", host, "image", "inspect", "--format", "{{.Id}}", tag)
+    if not result.returncode:
+        value = result.stdout.strip()
+        check(re.fullmatch(r"sha256:[0-9a-f]{64}", value), "Docker returned an invalid image ID.")
+        return value
+    if re.search(r"permission denied|operation not permitted|access denied", result.stderr, re.I):
+        raise ValueError("Supervisor Docker access denied. Check Docker access in this terminal.")
+    check(re.search(r"no such (?:image|object)\b", result.stderr, re.I),
+          "Could not confirm image absence. Check Docker Desktop and the active context.")
+    return None
+
+
+def pull_approved_image(target, tag):
+    """The caller has confirmed this exact Dockerfile reference on this engine."""
+    check(target == pull_target(), "Docker target changed. Preview recovery again.")
+    check(base_images("FROM " + tag) == [tag], "Invalid Dockerfile image.")
+    image = inspect_for_pull(target, tag)
+    if image:
+        return image
+    cli, host = target
+    result = docker_command(cli, "--host", host, "image", "pull", "--quiet", tag, timeout=600)
+    check(not result.returncode, f"Docker pull failed for {tag}. Check registry access and image availability.")
+    image = inspect_for_pull(target, tag)
+    check(image, f"Docker could not verify {tag} after the pull.")
+    return image
 
 
 def base_images(dockerfile):

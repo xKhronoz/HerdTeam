@@ -231,8 +231,8 @@ def agent_check(config):
         state = runtime["status"]
     docker = "not_requested"
     if runtime["docker"]:
-        if (not os.getenv("DOCKER_HOST", "unix://").startswith("unix://")
-                or os.getenv("DOCKER_CONTEXT", "default") not in ("default", "desktop-linux", "colima", "orbstack")):
+        if (not (os.getenv("DOCKER_HOST") or "unix://").startswith("unix://")
+                or (os.getenv("DOCKER_CONTEXT") or "default") not in ("default", "desktop-linux", "colima", "orbstack")):
             docker = "unconfirmed"
         else:
             docker, _ = probe(["docker", "version", "--format", "{{.Server.Version}}"], os.environ.copy())
