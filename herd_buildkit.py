@@ -183,7 +183,7 @@ def seed(env, store, plan, target):
         check(lines, "No Maven files to seed.")
         (root / "checksums").write_text("".join(lines))
         # Invalidate the seed step even after builder garbage collection. Keep the mount itself reusable.
-        recipe = [f"FROM {plan['builder']}", "USER 0", "ARG HERDTEAM_SEED"]
+        recipe = [f"FROM {plan['builder']}", "ARG HERDTEAM_SEED"]
         for cache_id in plan["mounts"]:
             opts = f"type=cache,target={TARGET},sharing=locked"
             if cache_id != TARGET:

@@ -69,6 +69,7 @@ class BuildKitTests(unittest.TestCase):
             self.assertEqual({p.name for p in opts["cwd"].iterdir()}, {"checksums", "repository"})
             self.assertIn("sha256sum", opts["input"])
             self.assertNotIn("COPY", opts["input"])
+            self.assertNotIn("USER ", opts["input"])
             self.assertNotIn("BUILDX_BUILDER", opts["env"])
             return subprocess.CompletedProcess(argv, 0)
         with patch.object(env, "pull_target", return_value=target), patch.object(env, "inspect_for_pull", return_value=IMAGE), \
