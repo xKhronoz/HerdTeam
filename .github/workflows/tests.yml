@@ -6,6 +6,7 @@ on:
     paths:
       - herdteam
       - herd_environment.py
+      - herd_runtime.py
       - team.json
       - install.sh
       - tests/**
@@ -16,6 +17,7 @@ on:
     paths:
       - herdteam
       - herd_environment.py
+      - herd_runtime.py
       - team.json
       - install.sh
       - tests/**

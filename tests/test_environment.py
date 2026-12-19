@@ -123,6 +123,9 @@ class RecoveryTests(WorkflowFixture):
         (self.repo / "pom.xml").write_text(POM)
         (self.repo / "Dockerfile").write_text("FROM maven:3.9.12-eclipse-temurin-21")
         ht.git(self.repo, "add", "pom.xml", "Dockerfile")
+        tools = patch.object(ht.runtime_tools, "candidates", return_value=[])
+        tools.start()
+        self.addCleanup(tools.stop)
         image = patch.object(env, "local_image", return_value="sha256:" + "a" * 64)
         image.start()
         self.addCleanup(image.stop)
@@ -183,7 +186,27 @@ class RecoveryTests(WorkflowFixture):
         with self.assertRaises(ht.Stop):
             self.cmd("recover")
 
+    def test_unchanged_dependency_does_not_spend_a_retry(self):
+        self.cmd("cache", "import", str(self.inputs))
+        with self.assertRaisesRegex(ht.Stop, "unchanged environment"):
+            self.team.execute()
+        self.assertNotIn("recoveries", ht.existing(self.sid).s)
+
+    def test_new_dependency_is_eligible_on_resume(self):
+        self.blocked()
+        self.cmd("cache", "import", str(self.inputs))
+        self.cmd("resume")
+        self.assertTrue(ht.existing(self.sid).s["recoveries"][0]["automatic"])
+
+    def test_transient_diagnostic_does_not_loop(self):
+        self.block = 4
+        self.category = "ENVIRONMENT_FAILURE"
+        with self.assertRaisesRegex(ht.Stop, "unchanged environment"):
+            self.team.execute()
+        self.assertEqual(len(ht.existing(self.sid).s["recoveries"]), 1)
+
     def test_automatic_recovery_and_same_input_check_reuse(self):
+        self.category = "ENVIRONMENT_FAILURE"
         self.cmd("cache", "import", str(self.inputs))
         self.team.execute()
         self.assertTrue(self.team.s["recoveries"][0]["automatic"])
@@ -193,12 +216,13 @@ class RecoveryTests(WorkflowFixture):
 
     def test_bounded_retries_pause_and_keep_reports(self):
         self.cmd("cache", "import", str(self.inputs))
+        self.category = "FLAKY_TEST"
         self.block = 5
         with self.assertRaisesRegex((ValueError, ht.Stop), "budget"):
             self.team.execute()
         s = ht.existing(self.sid).s
-        self.assertEqual(len(s["recoveries"]), 2)
-        self.assertEqual(len(s["retired"]["r0-qa"]), 2)
+        self.assertEqual(len(s["recoveries"]), 1)
+        self.assertEqual(len(s["retired"]["r0-qa"]), 1)
         self.assertNotIn("release", s["jobs"])
         self.assertEqual(ht.run_status(ht.existing(self.sid)), "blocked")
 
