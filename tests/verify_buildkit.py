@@ -21,7 +21,8 @@ def fixture_image(tmp, tag):
     with tarfile.open(tmp / "root.tar", "w", dereference=True) as root:
         for name, source in entries.items():
             root.add(source, arcname=name.lstrip("/"))
-    subprocess.run(["docker", "import", str(tmp / "root.tar"), tag], check=True)
+    subprocess.run(["docker", "import", "--change", "ENV PATH=/bin:/usr/bin", str(tmp / "root.tar"), tag],
+                   check=True)
 
 
 def main():

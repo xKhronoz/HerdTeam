@@ -191,7 +191,7 @@ def seed(env, store, plan, target):
             recipe.append(f"RUN --network=none --mount=type=bind,target=/inputs --mount={opts} "
                           f'test -n "$HERDTEAM_SEED" && cd {TARGET} && '
                           "cp -R /inputs/repository/. . && sha256sum --quiet -c /inputs/checksums")
-        args = [cli, "--host", host, "build", "--network=none", "--pull=false", "--output=type=cacheonly",
+        args = [cli, "--host", host, "build", "--network=none", "--pull=false", "--progress=plain", "--output=type=cacheonly",
                 "--build-arg", "BUILDKIT_CACHE_MOUNT_NS=" + plan["namespace"],
                 "--build-arg", "HERDTEAM_SEED=" + secrets.token_hex(12), "-f", "-", "."]
         settings = dict(os.environ, DOCKER_BUILDKIT="1")
@@ -202,7 +202,10 @@ def seed(env, store, plan, target):
                                     capture_output=True, text=True, errors="replace", timeout=600)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise ValueError("BuildKit preparation failed or timed out. Check Docker Desktop.") from error
-        check(not result.returncode, "BuildKit cache preparation failed. Check the local builder and image access.")
+        if result.returncode:
+            details = (result.stderr or result.stdout or "").strip().splitlines()
+            reason = " · ".join("".join(c for c in line if c.isprintable()) for line in details[-12:])
+            raise ValueError("BuildKit cache preparation failed. " + reason[-1500:])
 
 
 def matches(plan, info):
