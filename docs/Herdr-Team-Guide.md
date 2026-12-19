@@ -713,7 +713,7 @@ Each relevant job receives a private launcher. Its `environment.runtime.prefligh
 
 #### Approve an image pull and local tools
 
-Run `/recover --dry-run` to inspect proposed changes. For a missing image dependency, HerdTeam checks whether the exact reference appears in the candidate's committed Dockerfile. It recognizes literal tagged or digest-pinned `FROM` references and simple `ARG` defaults. Only images identified in the blocker and confirmed absent by the local Docker engine are eligible. If Docker reports a permission error, check Docker Desktop and access from the supervisor terminal first.
+Run `/recover --dry-run` to inspect proposed changes. For a missing image dependency, HerdTeam checks whether the exact reference appears in the candidate's committed Dockerfile. It recognizes literal tagged or digest-pinned `FROM` references and simple `ARG` defaults. For an image-only failure, only images identified in the blocker and confirmed absent by the local Docker engine are eligible. BuildKit recovery also checks the related production and smoke Dockerfiles. If Docker reports a permission error, check Docker Desktop and access from the supervisor terminal first.
 
 Run `/recover` in the original workspace. Review the registry and image, local Docker socket and installation paths. The prompt shows the options that apply.
 
@@ -728,6 +728,23 @@ Run `/recover` in the original workspace. Review the registry and image, local D
 Only the interactive supervisor can make an approved download. The approval applies to the displayed references for this invocation. Previews, automatic retries, `--auto` and noninteractive runs cannot authorize downloads. Docker uses its configured registry access. Pulled images stay in the local Docker cache, including after a later step fails. HerdTeam rechecks the candidate, handoff, selected tools and image IDs before retrying. A cancelled or failed setup leaves the original job and retry budget intact.
 
 **Agent Docker access is checked separately.** An image recovery requires the same image ID inside the agent. If the agent reports a denial, inspect its tab and use the provider's normal approval flow if appropriate. Have the agent rerun the preflight and affected checks, finish its handoff, then use `/resume`. The preflight alone never satisfies a QA or review check.
+
+#### Recover a BuildKit Maven cache
+
+A successful Maven test in a container can use a private copy of the managed repository while a Dockerfile build sees an empty cache mount. When QA reports missing Maven artifacts in BuildKit, run `/recover --dry-run` in the session. The preview lists the committed Dockerfiles, local base images, verified file count and any proposed downloads.
+
+1. Check the module and smoke-test inputs. This recovery supports one Maven module with a recognized Maven Temurin builder and a cache at `/root/.m2/repository`. It includes nested Dockerfiles in test, tests, integration and smoke directories. A current managed Maven snapshot is required.
+2. Run `/recover`. Type `buildkit` to prepare the cache offline. If the preview lists missing dependencies or images, `setup` approves those downloads and cache preparation together. Press Enter to cancel. The supervisor rechecks the handoff and candidate before acting.
+3. The supervisor copies verified artifacts into a project-specific [BuildKit cache namespace](https://docs.docker.com/reference/dockerfile/#buildkit-built-in-build-args). The preparation build uses a generated Dockerfile, a private artifact directory and checksums. Its build steps have networking disabled. No project scripts run during preparation. The original project files stay unchanged.
+4. The replacement agent uses the supplied `environment.buildkit_prefix` before both `docker build` and the shell command that runs the original smoke script. This shares the prepared cache with nested Docker builds. The agent needs a fresh Docker preflight, matching image IDs, a successful build using that prefix and the complete verification report.
+
+**Downloads.** Only exact missing release paths derived from the committed POM are proposed for Maven Central. These include imported BOMs, the parent POM and explicitly versioned direct dependencies and plugins. The supervisor checks published checksums before adding a new cache generation. Dynamic versions, snapshots, private repositories and arbitrary transitive resolution require a trusted cache import. Missing smoke-test images follow the same exact-reference approval rules as production images. Approved downloads can remain cached even if a later operation fails.
+
+**Access and retries.** A prior Docker denial can show as stale when later QA evidence records successful access after approval. This does not grant Docker access. If the supervisor cannot inspect the local Docker engine, restore access in the original terminal first. If the replacement agent needs approval, handle it in that tab and have the agent rerun its assigned preflight. A report of a current permission denial still pauses recovery.
+
+The cache persists in the local builder until Docker removes it. Later verification jobs in the same run reuse the namespace while the module, input files, snapshot and base images match. Docker cleanup and HerdTeam cache cleanup are separate. A prepared cache never counts as a passed test.
+
+An explicit recovery can use one additional BuildKit attempt per logical job after its positive dependency budget has been exhausted. Setup must succeed before the attempt is recorded. A repeated setup with the same namespace, automatic resumption and a zero dependency budget cannot use this exception. Existing repair limits, prior handoffs and required checks are preserved.
 
 #### Environments and dependency storage
 

@@ -7,6 +7,7 @@ on:
       - herdteam
       - herd_environment.py
       - herd_runtime.py
+      - herd_buildkit.py
       - team.json
       - install.sh
       - tests/**
@@ -18,6 +19,7 @@ on:
       - herdteam
       - herd_environment.py
       - herd_runtime.py
+      - herd_buildkit.py
       - team.json
       - install.sh
       - tests/**
@@ -37,3 +39,12 @@ jobs:
           persist-credentials: false
       - name: Exercise desktop and TUI workflows with simulated agents
         run: python3 -B -m unittest discover -s tests -v
+  buildkit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify offline Maven cache sharing and isolation with BuildKit
+        run: python3 -B tests/verify_buildkit.py

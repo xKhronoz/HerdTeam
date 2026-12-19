@@ -72,6 +72,14 @@ def docker_denied(report):
                           r"(?:permission denied|access denied).{0,65}docker", text, re.I))
 
 
+def later_docker_access(report):
+    """An agent observation can make an old probe stale, never grant access."""
+    text = blocker_text(report)
+    return (re.search(r"\b(?:approved|approval granted|after (?:normal |operator )?approval)\b", text, re.I)
+            and re.search(r"(?:docker|images?).{0,65}(?:success|passed|accessible|succeeded)"
+                          r"|successfully (?:inspected|built|ran).{0,30}(?:docker|images?)", text, re.I))
+
+
 def classify(report):
     status = report.get("status")
     if status == "OK":
@@ -98,7 +106,7 @@ def classify(report):
     for kind in ("DEPENDENCY_MISSING", "NETWORK_RESTRICTED", "ENVIRONMENT_FAILURE", "FLAKY_TEST"):
         if kind in flags:
             return kind
-    if image_blocked(report):
+    if image_blocked(report) or buildkit_blocked(report):
         return "DEPENDENCY_MISSING"
     patterns = (("DEPENDENCY_MISSING", r"(?:missing|absent|cannot resolve|unavailable).{0,80}(?:dependenc|bom|artifact|maven plugin)|(?:bom|dependenc|artifact|maven plugin).{0,70}(?:missing|absent|not cached|unavailable|not found)"),
                 ("RUNTIME_MISSING", r"(?:java|jdk|mvn|maven|docker|node|python).{0,30}(?:not installed|command not found|runtime missing|unavailable|absent)"),
@@ -241,13 +249,23 @@ class Store:
     def expired(self, manifest):
         return time.time() - manifest["created"] >= self.config["cache_days"] * 86400
 
-    def import_paths(self, roots):
+    def import_paths(self, roots, *, extend=None):
         check(roots, "Specify a dependency directory")
         maximum = self.config["cache_max_mb"] * 1024 * 1024
         with self.locked(), tempfile.TemporaryDirectory(dir=self.path, prefix=".import-") as temp:
             stage = Path(temp) / "snapshot"
             directory(stage / "files")
             files, size = {}, 0
+            if extend is not None:
+                items = self.generations()
+                check(self.manager == "maven" and items, "Expected an existing Maven snapshot.")
+                base = self.verify(items[0])
+                check(not self.expired(base) and base["digest"] == extend, "Maven snapshot changed during setup.")
+                files, size = dict(base["files"]), base["bytes"]
+                for name in files:
+                    dest = stage / "files" / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(items[0] / "files" / name, dest)
             for root in roots:
                 check(not root.is_symlink() and root.is_dir() and root.stat().st_uid == os.getuid(),
                       f"Use an owned dependency directory {root}")
@@ -544,7 +562,16 @@ def inspect(team, config, sha=None, *, verify=False, target=None, paths=None, or
                 suggestions=hints, observations=observations, sha=sha, checked_at=int(time.time()))
 
 
+def buildkit_blocked(report):
+    text = blocker_text(report)
+    return bool(re.search(r"buildkit|cache mount|/root/\.m2/repository", text, re.I)
+                and re.search(r"\b(?:maven|mvn|boms?)\b|/root/\.m2", text, re.I)
+                and re.search(r"missing|absent|not cached|cannot resolve|lacks?|unavailable|not found", text, re.I))
+
+
 def image_blocked(report):
+    if buildkit_blocked(report):
+        return False
     return bool(re.search(r"\b(?:image|tag)\b.{0,60}(?:unavailable|absent|missing|not found)|"
                           r"(?:missing|unavailable).{0,40}\b(?:image|tag)\b", blocker_text(report), re.I))
 

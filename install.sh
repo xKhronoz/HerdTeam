@@ -77,7 +77,7 @@ def refresh(source):
 
 
 def stage(source, dest, tmp, installed):
-    for name in ("herdteam", "herd_environment.py", "herd_runtime.py", "team.json", "install.sh"):
+    for name in ("herdteam", "herd_environment.py", "herd_runtime.py", "herd_buildkit.py", "team.json", "install.sh"):
         check(regular(source / name), f"Missing source file {name}.")
     config = json.loads((source / "team.json").read_text())
     validate(config)
@@ -91,10 +91,10 @@ def stage(source, dest, tmp, installed):
               f"Missing or invalid bundled skill {skill}.")
     shutil.copytree(bundle, tmp / "skills", ignore=shutil.ignore_patterns(
         "__pycache__", "*.pyc", "*.pyo", ".DS_Store", ".git", ".venv", ".env"))
-    for name in ("herdteam", "herd_environment.py", "herd_runtime.py", "install.sh"):
+    for name in ("herdteam", "herd_environment.py", "herd_runtime.py", "herd_buildkit.py", "install.sh"):
         shutil.copyfile(source / name, tmp / name)
         (tmp / name).chmod(0o700)
-    for name in ("herdteam", "herd_environment.py", "herd_runtime.py"):
+    for name in ("herdteam", "herd_environment.py", "herd_runtime.py", "herd_buildkit.py"):
         compile((tmp / name).read_bytes(), name, "exec")
     (tmp / ".source").write_text(str(source))
     shutil.copyfile(source / "team.json", tmp / ".defaults.json")
