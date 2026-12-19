@@ -707,11 +707,27 @@ HERDTEAM_JAVA_HOME=/opt/jdk-21 HERDTEAM_MAVEN_HOME=/opt/apache-maven \
   herdteam recover a1b2c3d4
 ```
 
-A previous attempt may have unpacked tools under `/tmp/herdr-RUN_ID-tools`. A preview can suggest these paths without executing them. For a missing JVM toolchain, interactive recovery asks you to type `trust` before probing those tools. Only confirm installations you recognize. HerdTeam remembers the selection for this run and rechecks paths and hashes of launchers and selected version files. It never installs or downloads tools.
+A previous attempt may have unpacked tools under `/tmp/herdr-RUN_ID-tools`. A preview can suggest these paths without executing them. Interactive recovery can offer these tools even when QA stopped on a missing Docker image. Only confirm installations you recognize. HerdTeam remembers the selection for this run and rechecks paths and hashes of launchers and selected version files. It never installs or downloads tools.
 
 Each relevant job receives a private launcher. Its `environment.runtime.preflight` command runs inside the agent tab and records observations for that attempt and candidate. The launcher supplies the Java and Maven homes and updates the tool search path for each command. Maven runs offline. With a single managed Maven repository, the launcher selects the job's private copy. With multiple repositories the agent must select the matching copy from the brief.
 
-**Docker access is checked separately.** If the agent reports a denial, inspect its tab and use the provider's normal approval flow if appropriate. Have the agent rerun the preflight and affected checks, finish its handoff, then use `/resume`. A missing Dockerfile image requires the exact local reference. HerdTeam can read literal tagged or digest-pinned `FROM` references and simple `ARG` defaults. It inspects local images without pulling or retagging them. Make the required image available through your approved process and repeat `/recover --dry-run`. An image recovery requires the same image ID inside the agent before it can pass. The preflight alone never satisfies a QA or review check.
+#### Approve an image pull and local tools
+
+Run `/recover --dry-run` to inspect proposed changes. For a missing image dependency, HerdTeam checks whether the exact reference appears in the candidate's committed Dockerfile. It recognizes literal tagged or digest-pinned `FROM` references and simple `ARG` defaults. Only images identified in the blocker and confirmed absent by the local Docker engine are eligible. If Docker reports a permission error, check Docker Desktop and access from the supervisor terminal first.
+
+Run `/recover` in the original workspace. Review the registry and image, local Docker socket and installation paths. The prompt shows the options that apply.
+
+| Input | Effect |
+| --- | --- |
+| `setup` | Validate the proposed JDK and Maven, then pull the listed images. |
+| `pull` | Pull the listed images without approving additional tools. |
+| `trust` | Validate and use the proposed tools when no download is needed. |
+| `skip` | Proceed without optional tools when the image is already local. |
+| Enter | Cancel without using a retry. |
+
+Only the interactive supervisor can make an approved download. The approval applies to the displayed references for this invocation. Previews, automatic retries, `--auto` and noninteractive runs cannot authorize downloads. Docker uses its configured registry access. Pulled images stay in the local Docker cache, including after a later step fails. HerdTeam rechecks the candidate, handoff, selected tools and image IDs before retrying. A cancelled or failed setup leaves the original job and retry budget intact.
+
+**Agent Docker access is checked separately.** An image recovery requires the same image ID inside the agent. If the agent reports a denial, inspect its tab and use the provider's normal approval flow if appropriate. Have the agent rerun the preflight and affected checks, finish its handoff, then use `/resume`. The preflight alone never satisfies a QA or review check.
 
 #### Environments and dependency storage
 
@@ -726,7 +742,7 @@ Dependency snapshots live in `$HERDTEAM_HOME/cache/projects`, under the state di
 | npm | npm cache root. Imports verified SHA-512 payloads from `_cacache/content-v2`. Request logs and HTTP metadata are excluded. |
 | pip | Trusted wheel directory. Imports wheel files for offline installation. |
 
-The Gradle and npm adapters supply artifacts only. A fresh build may also need resolver metadata. Images must already be present locally. No agent receives write access to the shared store through this feature. Each relevant job gets a private copy under its mailbox. Normal run cleanup removes those copies and preserves shared caches. Inspect or prune project caches before removing the final checkout. Cache limits apply per repository and manager, excluding private job copies. Expired generations are ignored until pruned or refreshed.
+The Gradle and npm adapters supply artifacts only. A fresh build may also need resolver metadata. Agent builds use local images. Use interactive recovery to approve a missing image download. No agent receives write access to the shared store through this feature. Each relevant job gets a private copy under its mailbox. Normal run cleanup removes those copies and preserves shared caches. Inspect or prune project caches before removing the final checkout. Cache limits apply per repository and manager, excluding private job copies. Expired generations are ignored until pruned or refreshed.
 
 #### Retry limits and evidence
 
@@ -746,7 +762,7 @@ Edit the optional `recovery` section in the installed `team.json`. These are the
 }
 ```
 
-Limits apply per logical job, including across restarts. Set `enabled` to false for manual retries only. Dependency and restricted-network failures share a budget and require existing managed inputs. Runtime and environment failures share another. A suspected flaky test needs an explicit blocked handoff and has its own diagnostic budget. A confirmed failed test stays failed. Automatic retries observe the backoff. No retry changes provider permissions or authorizes network access.
+Limits apply per logical job, including across restarts. Set `enabled` to false for manual retries only. Dependency and restricted-network failures share a budget and require existing managed inputs. Runtime and environment failures share another. A suspected flaky test needs an explicit blocked handoff and has its own diagnostic budget. A confirmed failed test stays failed. Automatic retries observe the backoff. Retries leave provider permissions unchanged. A supervisor image pull requires its own explicit approval.
 
 For missing dependencies or runtimes, unchanged inputs hold the retry. A transient environment failure allows one diagnostic attempt on the same inputs, subject to the configured budget. A blocked JVM job from an older installation may have exhausted its positive environment budget before it had a job launcher. In that case, an explicit `/recover` can use one additional attempt per job with a newly validated toolchain. This exception never runs automatically, never resets the existing counters and requires a successful agent runtime preflight. Setting the environment budget to zero disables it.
 
