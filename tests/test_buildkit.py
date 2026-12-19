@@ -57,10 +57,20 @@ class BuildKitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             self.store.import_paths([self.input], extend=self.plan["cache"])
 
+    def test_runtime_identity_only_from_last_stage(self):
+        stages = "FROM builder\nUSER 999\nFROM runtime\n"
+        self.assertIsNone(bk.runtime_user(stages + "# USER 1"))
+        self.assertEqual(bk.runtime_user(stages + "user 10001:2000\n"), "10001:2000")
+        self.assertEqual(bk.probes({"a": "10001", "b": "10001:10001"}), ["10001:10001"])
+        self.assertEqual(bk.probes({"a": "app", "b": "$USER", "c": "0", "d": "1\nRUN bad", "e": None}),
+                         ["65534:65534"])
+        self.assertFalse(bk.matches({}, {}))
+
     def test_seed_only_verified_artifacts_no_project_context(self):
         target = ("/bin/docker", "unix:///example")
         plan = dict(self.plan, downloads=[], images={MAVEN: IMAGE}, builder=MAVEN,
-                    namespace="herdteam-" + "a" * 32, mounts=[bk.TARGET])
+                    namespace="herdteam-" + "a" * 32, mounts=[bk.TARGET], permissions=bk.PERMISSIONS,
+                    runtime_users={"Dockerfile": "10001:10001"})
         def run(argv, **opts):
             self.assertIn("--network=none", argv)
             self.assertIn("--pull=false", argv)
@@ -69,7 +79,11 @@ class BuildKitTests(unittest.TestCase):
             self.assertEqual({p.name for p in opts["cwd"].iterdir()}, {"checksums", "repository"})
             self.assertIn("sha256sum", opts["input"])
             self.assertNotIn("COPY", opts["input"])
-            self.assertNotIn("USER ", opts["input"])
+            self.assertIn("USER 10001:10001", opts["input"])
+            self.assertIn("id=" + bk.TARGET + ",target=/probe,sharing=locked,ro", opts["input"])
+            self.assertEqual(opts["cwd"].stat().st_mode & 0o777, 0o700)
+            for path in opts["cwd"].rglob("*"):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o755 if path.is_dir() else 0o644)
             self.assertNotIn("BUILDX_BUILDER", opts["env"])
             return subprocess.CompletedProcess(argv, 0)
         with patch.object(env, "pull_target", return_value=target), patch.object(env, "inspect_for_pull", return_value=IMAGE), \
@@ -97,7 +111,7 @@ class BuildKitRecoveryTests(WorkflowFixture):
             mock.start()
             self.addCleanup(mock.stop)
         (self.repo / "pom.xml").write_text(POM)
-        (self.repo / "Dockerfile").write_text(f"FROM {MAVEN} AS build\n" + STEP + f"FROM {JAVA}\n")
+        (self.repo / "Dockerfile").write_text(f"FROM {MAVEN} AS build\n" + STEP + f"FROM {JAVA}\nUSER 10001:10001\n")
         smoke = self.repo / "src/test/local"
         smoke.mkdir(parents=True)
         (smoke / "Dockerfile").write_text(f"FROM {BROKER} AS broker\nFROM {MAVEN}\n" + STEP)
@@ -204,6 +218,7 @@ class BuildKitRecoveryTests(WorkflowFixture):
         subprocess.run(info["buildkit_prefix"] + " sh -c 'docker build -f smoke -'", shell=True,
                        check=True, capture_output=True)
         self.assertEqual(self.log.read_text().count("BUILDKIT_CACHE_MOUNT_NS=" + namespace), 2)
+        self.assertEqual(self.log.read_text().count("BUILDKIT_SANDBOX_HOSTNAME=" + namespace), 2)
         with self.assertRaisesRegex(ht.Stop, "exact local images"):
             ht.main(["resume", self.sid])
         agent = dict(os.environ, PATH=str(self.cli.parent) + ":" + os.defpath, DOCKER_CONTEXT="default",
@@ -219,3 +234,94 @@ class BuildKitRecoveryTests(WorkflowFixture):
         review["profiles"].append(dict(directory="tests/extra", repository=None,
                                        manifests={"Dockerfile": "new"}, base_images={}))
         self.assertFalse(bk.matches(review["buildkit"], review))
+
+    def legacy_failure(self):
+        plan = bk.prepare(env, self.team, ht.inspect_environment(self.team, env.DEFAULTS), env.DEFAULTS)
+        plan.pop("permissions")
+        plan.pop("runtime_users")
+        plan["namespace"] = "herdteam-" + "0" * 32
+        self.team.s["recoveries"].append(dict(self.team.s["recoveries"][-1], budget="buildkit_setup",
+                                              setup=dict(buildkit=plan)))
+        row = dict(check="Smoke test", command="docker build .", status="FAIL", exit=1,
+                   evidence="UID 10001 confirmed cached lib/example.jar mode 0600 unreadable.")
+        self.report = dict(summary="Packaging failed", status="FAIL", sha=self.job["sha"], results=[row])
+        ht.save(self.path, self.report)
+        ht.save(self.sidecar, dict(id=self.job["probe_id"], sha=self.job["sha"], docker="ok", runtime="ok"))
+        self.job.update(phase="returned", reply=self.report)
+        self.team.checkpoint()
+        return plan
+
+    def test_migrate_returned_failure_once_without_another_repair(self):
+        old = self.legacy_failure()
+        with patch.object(bk, "seed") as seed, patch("builtins.input", return_value="") as prompt:
+            self.assertEqual(ht.packaging_retry(self.team.s), "r0-qa")
+            preview = ht.recover_job(self.team, "r0-qa", self.report, dry=True)
+            self.assertEqual(preview["category"], "DEPENDENCY_UNREADABLE")
+            self.assertEqual(preview["budget"], "packaging_permissions")
+            self.assertNotEqual(preview["setup"]["buildkit"]["namespace"], old["namespace"])
+            self.assertFalse(ht.recover_job(self.team, "r0-qa", self.report, automatic=True))
+            prompt.assert_not_called()
+            with self.assertRaisesRegex(ht.Stop, "Cancelled"):
+                ht.main(["recover", self.sid])
+            seed.assert_not_called()
+            prompt.return_value = "buildkit"
+            seed.side_effect = ValueError("unreadable")
+            with self.assertRaisesRegex(ht.Stop, "unreadable"):
+                ht.main(["recover", self.sid])
+            self.assertEqual(ht.existing(self.sid).s["jobs"]["r0-qa"], self.job)
+            seed.side_effect = None
+            with self.assertRaisesRegex(ht.Stop, "BuildKit prefix"):
+                ht.main(["recover", self.sid])
+        team = ht.existing(self.sid)
+        self.assertEqual(ht.read(self.path), self.report)
+        self.assertEqual(team.s["retired"]["r0-qa"][-1]["reply"], self.report)
+        job = team.s["jobs"]["r0-qa"]
+        self.assertEqual(job["sha"], self.job["sha"])
+        self.assertEqual(team.s["recoveries"][-1]["budget"], "packaging_permissions")
+        info = ht.read(Path(job["brief"]))["environment"]
+        self.assertEqual(info["prior_qa"], [])
+        self.assertEqual(info["buildkit"]["permissions"], bk.PERMISSIONS)
+        subprocess.run(info["buildkit_prefix"] + " docker build --target=build .", shell=True, check=True)
+        with self.assertRaisesRegex(ht.Stop, "BuildKit prefix"):
+            ht.main(["resume", self.sid])
+        subprocess.run(info["buildkit_prefix"] + " docker build .", shell=True, check=True)
+        agent = dict(os.environ, PATH=str(self.cli.parent) + ":" + os.defpath, DOCKER_CONTEXT="default",
+                     DOCKER_HOST="unix:///example")
+        subprocess.check_output(shlex.split(info["runtime"]["preflight"]), env=agent)
+        ht.main(["resume", self.sid])
+        state = ht.existing(self.sid).s
+        self.assertEqual(state["candidate"], self.job["sha"])
+        self.assertEqual(state["repairs"], 0)
+        job.update(phase="returned", reply=self.report)
+        self.assertIsNone(ht.packaging_retry(team.s))
+
+    def test_migration_rejects_defects_unrelated_holds_stale_inputs_and_disabled_budget(self):
+        old = self.legacy_failure()
+        row = self.report["results"][0]
+        for change in (dict(evidence="NoClassDefFoundError"), dict(failure_category="PROVIDER_POLICY"),
+                       dict(command="mvn test"), dict(check="other"), dict(exit=0)):
+            with patch.dict(row, change):
+                self.assertIsNone(ht.packaging_retry(self.team.s))
+        with patch.dict(old, permissions=bk.PERMISSIONS):
+            self.assertIsNone(ht.packaging_retry(self.team.s))
+        with patch.dict(self.images, {JAVA: "sha256:" + "2" * 64}), self.assertRaisesRegex(ht.Stop, "Restore"):
+            ht.main(["recover", self.sid])
+        with patch.object(ht, "recovery_config", return_value=dict(env.DEFAULTS, dependency_retries=0)), \
+                self.assertRaisesRegex(ht.Stop, "disabled"):
+            ht.main(["recover", self.sid])
+        ht.save(self.path, dict(self.report, summary="changed"))
+        with self.assertRaisesRegex(ht.Stop, "matching legacy"):
+            ht.main(["recover", self.sid])
+        self.assertEqual(ht.existing(self.sid).s["jobs"]["r0-qa"], self.job)
+
+    def test_only_matching_independent_evidence_is_offered(self):
+        selection = {"java": "fixture"}
+        info = dict(profiles=[], copies=[], sha="same", runtime=dict(status="ok", selection=selection))
+        checks = ["Maven", "Broker smoke", "Package"]
+        good = dict(check=checks[0], command="mvn -o test", status="OK", exit=0)
+        rows = [good, dict(good, check=checks[1]), dict(good, check=checks[2], status="FAIL", exit=1)]
+        job = dict(sha="same", required_checks=checks, environment_id=ht.profile_id(info),
+                   runtime_id=env.digest(selection), reply=dict(results=rows))
+        self.assertEqual(ht.packaging_evidence(job, info, checks), [good])
+        for change in (dict(sha="other"), dict(required_checks=[]), dict(environment_id="old"), dict(runtime_id="old")):
+            self.assertEqual(ht.packaging_evidence(dict(job, **change), info, checks), [])

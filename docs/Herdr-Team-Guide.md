@@ -746,6 +746,18 @@ The cache persists in the local builder until Docker removes it. Later verificat
 
 An explicit recovery can use one additional BuildKit attempt per logical job after its positive dependency budget has been exhausted. Setup must succeed before the attempt is recorded. A repeated setup with the same namespace, automatic resumption and a zero dependency budget cannot use this exception. Existing repair limits, prior handoffs and required checks are preserved.
 
+#### Recover unreadable runtime JARs
+
+A build can pass Maven verification and still fail in the final image. A dependency copied with mode `0600` belongs to the build user. A different runtime user cannot read it. HerdTeam now stages verified JARs and POMs as `0644` under `0755` directories inside a private temporary directory. The source, managed cache, agent copies and Dockerfiles keep their original permissions.
+
+The new cache namespace includes a permission policy version. The launcher uses that namespace as the BuildKit sandbox hostname so a build cannot reuse an old layer with private dependencies. This affects the build steps only. Runtime containers retain their configured hostnames. Before QA starts, the supervisor verifies every seeded file by checksum as root and again through a read-only mount as the final numeric Dockerfile user. A bare UID uses the same numeric GID for the probe. For root, inherited, named or unresolved users, the preview shows a conservative `65534:65534` probe. This checks dependency readability only. The original image and smoke tests still have to run.
+
+If the latest full QA failed after older BuildKit setup, check `/recovery`. A `DEPENDENCY_UNREADABLE` diagnosis requires evidence of a private cached JAR that the non-root user could not read. A missing class alone is insufficient. Unrelated failures, provider holds or changes to the candidate, handoff, module, snapshot or local images prevent this recovery.
+
+1. Run `/recover --dry-run` in the original workspace. Check the images, Dockerfile users and probe identities.
+2. Run `/recover` and type `buildkit` to approve one offline migration. This works at the repair limit with a positive dependency retry setting, even after the ordinary retries and the initial setup attempt have been used. Cancellation or failed preparation spends nothing.
+3. The supervisor archives the failed QA report and dispatches fresh QA at the same commits. Prior successful independent results are available to the agent for review only when the plan, environment and toolchain match. The agent must account for every check and rerun packaging and affected smoke checks. A successful build stage alone is insufficient. A second packaging failure needs investigation before another repair.
+
 #### Environments and dependency storage
 
 HerdTeam scans up to five subdirectory levels in each relevant checkout. It identifies supported manifests, hashes build inputs, records tool paths and inspects local Dockerfile base images. Preflight reports missing host tools as advisory because agents can use a container or a separate JDK. It cannot prove every transitive dependency is available. Agents report missing dependencies separately from test failures. Execution profiles and successful usage are saved with the run. The next request in the session can recognize an unchanged profile. Operator notes are stored in the session controls.

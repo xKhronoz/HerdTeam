@@ -1906,7 +1906,8 @@ class Dashboard:
         elif hold == "steering":
             add("Review the proposal with /steering.", "1;33")
         elif exhausted:
-            command = f"herdteam resume {s['id']} --repairs {max(DEFAULT_REPAIRS, used + 1)}"
+            command = (f"herdteam recover {s['id']} --dry-run" if packaging_retry(s) else
+                       f"herdteam resume {s['id']} --repairs {max(DEFAULT_REPAIRS, used + 1)}")
             if width >= len(command) + 8:
                 add("Next    " + command, "1;33")
             else:
@@ -2033,7 +2034,7 @@ ENV_COMMANDS = {
     "cache": "Inspect, import, verify, prune or clean project dependencies",
     "knowledge": "List session discoveries or add a note",
     "verification": "Inspect check evidence for this run",
-    "recover": "Preview or retry blocked verification on the same commits",
+    "recover": "Preview or retry eligible verification on the same commits",
     "recovery": "Show recovery attempts and limits",
 }
 
@@ -2133,15 +2134,24 @@ def agent_capabilities(job, report=None):
     return result
 
 
-def plan_buildkit(team, key, info, config):
+def plan_buildkit(team, key, info, config, *, migration=False):
     setup = dict(pulls=[], tools={}, required=True)
     try:
         plan = buildkit.prepare(environment, team, info, config)
         setup["buildkit"] = plan
         events = [e for e in team.s.get("recoveries", []) if e["job"] == key]
         require(config["dependency_retries"] > 0, "Dependency retries are disabled.")
-        require(not any(e["budget"] == "buildkit_setup" for e in events),
-                "BuildKit recovery already used for this job. Inspect /agents and /verification.")
+        if migration:
+            setup["migration"] = True
+            old = events[-1]["setup"]["buildkit"]
+            require(all(plan["images"].values()), "Confirm Docker access and the original local images before migration.")
+            require(not plan["downloads"]
+                    and all(old.get(k) == plan[k] for k in ("cache", "repository", "directory", "dockerfiles",
+                                                            "mounts", "pom", "images", "builder", "artifacts")),
+                    "Restore the original Maven snapshot, Dockerfiles and local image IDs before migration.")
+        else:
+            require(not any(e["budget"] in ("buildkit_setup", "packaging_permissions") for e in events),
+                    "BuildKit recovery already used for this job. Inspect /agents and /verification.")
         require(not any(e.get("setup", {}).get("buildkit", {}).get("namespace") == plan["namespace"]
                         for e in events), "BuildKit inputs unchanged. Inspect the failed build before retrying.")
         target = environment.pull_target()
@@ -2189,6 +2199,8 @@ def provision_buildkit(team, job, setup, config, recheck):
 def recovery_setup(team, key, report, info, config):
     """Preview only. A report can identify a blocker, never supply a pull argument."""
     category = environment.classify(report)
+    if report.get("status") == "FAIL":
+        return plan_buildkit(team, key, info, config, migration=True)
     if category == "DEPENDENCY_MISSING" and environment.buildkit_blocked(report):
         return plan_buildkit(team, key, info, config)
     images = environment.required_images(report, info)
@@ -2241,8 +2253,12 @@ def show_setup(setup):
         print("  BuildKit · isolated Maven cache ·", plan["artifacts"], "verified files")
         if setup.get("target"):
             print("    " + display_text(setup["target"][1]))
-        for name in plan["dockerfiles"]:
-            print("    " + display_text(name))
+        if setup.get("migration"):
+            print("  One offline packaging retry · original QA failure retained · repair limit unchanged")
+        print("    Disposable files 0644 · directories 0755 · host cache unchanged")
+        for name, user in plan["runtime_users"].items():
+            print("    " + display_text(name) + " · USER " + display_text(user or "inherited"))
+        print("    Read checks as " + ", ".join(buildkit.probes(plan["runtime_users"])))
         for tag, image in plan["images"].items():
             print("    " + display_text(tag) + (" · local" if image else " · unconfirmed"))
         for name in plan["downloads"]:
@@ -2356,6 +2372,11 @@ def recovery_plan(team, key, report, info, config, automatic, setup):
     missing_jvm = category == "RUNTIME_MISSING" and rt["required"] and environment.jvm_blocked(report)
     changed_runtime = (missing_jvm and runtime_id and runtime_id != job.get("runtime_id")
                        and not any(e.get("runtime_id") == runtime_id for e in events))
+    if report.get("status") == "FAIL":
+        require(not automatic and setup.get("buildkit") and not setup.get("hold"),
+                setup.get("hold") or "Packaging recovery requires operator approval.")
+        return dict(budget="packaging_permissions", attempt=1, limit=1, provisioned=True,
+                    signature=environment.digest([signature, setup["buildkit"]["namespace"]]), runtime_id=runtime_id)
     bucket = environment.RETRY[category]
     previous = [e for e in events if e["budget"] == bucket]
     if setup.get("buildkit"):
@@ -2402,7 +2423,38 @@ def blocked_verification(s):
     return blocked
 
 
+def packaging_retry(s):
+    """Only the latest returned full QA using the legacy seeder can migrate once."""
+    if not s.get("recoveries") or s.get("candidate") or s.get("cleanup_started") or s.get("cleaned"):
+        return None
+    key = f"r{repair_state(s)[0]}-qa"
+    job = s["jobs"].get(key, {})
+    report = job.get("reply", {})
+    events = [e for e in s["recoveries"] if e["job"] == key]
+    if (not events or job.get("phase") != "returned" or job.get("role") != "qa" or job.get("focused")
+            or job.get("policy_blocked") or key in s.get("waiting", {}) or next(reversed(s["jobs"])) != key
+            or any(e["budget"] == "packaging_permissions" for e in events)
+            or environment.classify(report) != "CODE_DEFECT"
+            or not buildkit.permission_failure(report, job.get("required_checks"))):
+        return None
+    event = events[-1]
+    old = event.get("setup", {}).get("buildkit")
+    if (old and "permissions" not in old and event["sha"] == job["sha"] == report.get("sha")
+            and event["required"] == job["required_checks"]):
+        return key
+    return None
+
+
+def recovery_candidates(s):
+    reports = blocked_verification(s)
+    if key := packaging_retry(s):
+        reports[key] = s["jobs"][key]["reply"]
+    return reports
+
+
 def recovery_label(s):
+    if key := packaging_retry(s):
+        return f"{key}  ·  Unreadable runtime JARs  ·  /recover --dry-run"
     for key, report in blocked_verification(s).items():
         category = environment.classify(report)
         if category in environment.RETRY:
@@ -2495,6 +2547,18 @@ def matching_receipt(saved, expected):
 
 
 
+def packaging_evidence(job, info, required):
+    """Exact prior agent observations, kept separate from supervisor verification receipts."""
+    if (job.get("sha") != info["sha"] or job.get("required_checks") != required
+            or job.get("environment_id") != profile_id(info)
+            or not job.get("runtime_id") or info["runtime"]["status"] != "ok"
+            or job["runtime_id"] != environment.digest(info["runtime"]["selection"])):
+        return []
+    return [row for row in job["reply"]["results"] if row["status"] == "OK" and row["exit"] == 0
+            and not re.search(r"docker|buildkit|smoke|broker|sigterm|packaged image",
+                              row["command"] + " " + row["check"], re.I)]
+
+
 def prepare_environment(team, key, role, brief, tree, target, box):
     sha = brief["candidate_sha"]
     config = recovery_config()
@@ -2529,6 +2593,17 @@ def prepare_environment(team, key, role, brief, tree, target, box):
         if previous:
             require(previous["sha"] == sha and previous["required"] == required, "Recovery inputs changed")
             execution["recovery"] = previous
+            if previous["budget"] == "packaging_permissions":
+                archived = team.s["retired"][key][-1]
+                execution["prior_qa"] = packaging_evidence(archived, info, required)
+                brief["instructions"] += (
+                    " Retry packaging first. Only environment.prior_qa contains prior successful agent evidence "
+                    "on matching inputs. Validate its scope and cite the previous report for any reused check. "
+                    "Rerun anything uncertain. Run the original production Dockerfile through the final stage, "
+                    "check JAR access as the runtime USER and run the original broker smoke, health and SIGTERM "
+                    "checks afresh where required. A builder-only target cannot pass. Never modify the Dockerfiles, "
+                    "run the application as root or relax checks. If still failing, distinguish absent artifacts "
+                    "from unreadable files with path, UID, ownership, mode and a read test. Report real defects as FAIL.")
             if cache := previous.get("setup", {}).get("buildkit"):
                 require(cache == execution.get("buildkit"), "BuildKit inputs changed before dispatch.")
             if previous.get("images"):
@@ -2567,10 +2642,16 @@ def recover_job(team, key, report, *, automatic=False, dry=False):
     config = recovery_config()
     job = s["jobs"][key]
     category = environment.classify(report)
-    if automatic and (not config["enabled"] or environment.buildkit_blocked(report)):
+    migration = report.get("status") == "FAIL"
+    if automatic and (migration or not config["enabled"] or environment.buildkit_blocked(report)):
         return False
-    require(category in environment.RETRY and report.get("status") == "BLOCKED" and nonempty(report.get("summary"))
-            and job["role"] in VERIFY_ROLES and "reply" not in job and job["phase"] == "sent"
+    if migration:
+        require(packaging_retry(s) == key and job["reply"] == report and read(Path(job["result"])) == report,
+                "No matching legacy packaging failure. Inspect /verification.")
+        category = "DEPENDENCY_UNREADABLE"
+    require((migration or (category in environment.RETRY and report.get("status") == "BLOCKED"
+                            and "reply" not in job and job["phase"] == "sent"))
+            and job["role"] in VERIFY_ROLES and nonempty(report.get("summary"))
             and not job.get("policy_blocked") and not policy_report(report)
             and not s.get("candidate") and not s.get("cleanup_started") and not s.get("cleaned"),
             f"{category} needs operator attention. Inspect /agents {key}.")
@@ -2590,7 +2671,8 @@ def recover_job(team, key, report, *, automatic=False, dry=False):
                       images=environment.required_images(report, info),
                       suggestions=info["suggestions"], issues=info["issues"], caches=info["caches"])
         try:
-            environment.check_recovery(report, info)
+            if not migration:
+                environment.check_recovery(report, info)
             plan = recovery_plan(team, key, report, info, config, automatic, setup)
             output.update(next_attempt=plan["attempt"], limit=plan["limit"], budget=plan["budget"])
         except (Stop, ValueError) as error:
@@ -2612,7 +2694,8 @@ def recover_job(team, key, report, *, automatic=False, dry=False):
             options[0].import_paths([Path(p) for p in info["suggestions"]])
             info = inspect_environment(team, config, sha, verify=True)
     try:
-        environment.check_recovery(report, info)
+        if not migration:
+            environment.check_recovery(report, info)
     except ValueError as error:
         if automatic:
             team.note(f"{key} · {error} · use /recover to inspect local sources")
@@ -2710,7 +2793,7 @@ def environment_command(team, command_name, values, ui):
         if not dry:
             resume_session(rid, ui, expected=rid, recover=key or "auto")
             return
-        blocked = blocked_verification(team.s)
+        blocked = recovery_candidates(team.s)
         key = key or next(iter(blocked), None)
         require(key in blocked, "No blocked verification job. Inspect /recovery.")
         output = recover_job(team, key, blocked[key], dry=True)
@@ -2729,6 +2812,11 @@ def environment_command(team, command_name, values, ui):
     elif command_name == "verification":
         require(not values, "Use /verification [maven] [--json].")
         output = environment.register(team.s)
+        migration = packaging_retry(team.s)
+        if migration:
+            for row in output:
+                if row["job"] == migration:
+                    row["category"] = "DEPENDENCY_UNREADABLE"
         for key, report in blocked_verification(team.s).items():
             for row in output:
                 if row["job"] == key:
@@ -2745,6 +2833,7 @@ def environment_command(team, command_name, values, ui):
                 used = sum(event["job"] == key and event["budget"] == bucket for event in attempts)
                 remaining[key] = max(0, config[bucket] - used)
         output = dict(limits=config, attempts=attempts, blocked=categories, remaining=remaining,
+                      packaging_retry=packaging_retry(team.s),
                       buildkit=[k for k, r in reports.items() if categories[k] == "DEPENDENCY_MISSING"
                                 and environment.buildkit_blocked(r)],
                       agents={key: agent_capabilities(team.s["jobs"][key], r) for key, r in reports.items()})
@@ -2798,6 +2887,8 @@ def print_environment(name, output):
         for identity, job in output.get("successful", {}).items():
             line("Verified profile", identity[:12], job)
     elif name == "recovery":
+        if key := output.get("packaging_retry"):
+            line(key, "FAIL · DEPENDENCY_UNREADABLE", "one offline packaging retry · /recover --dry-run")
         for key, value in output["blocked"].items():
             left = output["remaining"].get(key, 0)
             if key in output["buildkit"]:
@@ -3680,7 +3771,8 @@ class Team:
                 require(nonempty(data.get("coverage")) and isinstance(evidence, list)
                         and len(evidence) == len(required)
                         and all(isinstance(r, dict) and nonempty(r.get("command")) and nonempty(r.get("evidence"))
-                                and type(r.get("exit")) is int and r["exit"] == 0 for r in evidence)
+                                and r.get("status", "OK") == "OK" and type(r.get("exit")) is int
+                                and r["exit"] == 0 for r in evidence)
                         and sorted(r["check"] for r in evidence) == sorted(required), f"Incomplete QA evidence at {path}")
         else:
             require(data.get("findings") == [] if status == "OK" else strings(data.get("findings")),
@@ -3694,6 +3786,8 @@ class Team:
                             f"{key} · run the assigned runtime preflight in the agent tab before resuming.")
                 if cache := previous.get("setup", {}).get("buildkit"):
                     marker = Path(job["brief"]).parent / key / ("runtime-" + job["probe_id"]) / "built"
+                    if previous["budget"] == "packaging_permissions":
+                        marker = marker.with_name("final-build")
                     require(environment.regular(marker) and marker.stat().st_size <= 128
                             and marker.read_bytes().strip() == cache["namespace"].encode(),
                             f"{key} · run the Docker build with the supplied BuildKit prefix before resuming.")
@@ -4822,7 +4916,10 @@ def status(team):
         partial = team.root / f"partial-r{used}.md"
         if partial.is_file():
             print("Partial report", partial)
-        print(f"To allow more repairs: herdteam resume {s['id']} --repairs {max(DEFAULT_REPAIRS, used + 1)}")
+        if packaging_retry(s):
+            print(f"Preview packaging recovery without another repair: herdteam recover {s['id']} --dry-run")
+        else:
+            print(f"To allow more repairs: herdteam resume {s['id']} --repairs {max(DEFAULT_REPAIRS, used + 1)}")
     for alert in team.diagnostics():
         print(alert)
     if team.repositories:
@@ -5191,7 +5288,7 @@ def resume_session(identifier, ui, repairs=None, prompt=None, *, expected=None, 
                     require(not s.get("candidate") and not proposal(data) and not data.get("hold"),
                             "Resolve pending holds or steering before recovery.")
                     require(inside() == (team.runtime, s["workspace"]), "Recover in the original Herdr workspace.")
-                    blocked = blocked_verification(s)
+                    blocked = recovery_candidates(s)
                     if recover == "auto":
                         require(len(blocked) == 1, "Choose a blocked verification job from /recovery.")
                         recover = next(iter(blocked))
@@ -5366,8 +5463,8 @@ HELP_TOPICS = {
          "Use /env check to compare supervisor tools, agent access, local images and managed caches."),
         ("/cache [ACTION]", "Manage project dependencies and storage.",
          "Use /cache verify, /cache import maven PATH, /cache prune or /cache clean. Cleanup needs confirmation."),
-        ("/recover [JOB]", "Retry blocked checks without spending a repair.",
-         "Use /recover --dry-run to preview BuildKit setup, downloads and tool paths. Setup needs your approval."),
+        ("/recover [JOB]", "Retry eligible checks without spending a repair.",
+         "Use /recover --dry-run to preview BuildKit setup, unreadable JAR recovery, downloads and tool paths. Setup needs your approval."),
         ("/recovery", "See failure categories and remaining retries.",
          "Environment budgets are separate from code repairs. Provider and operator holds stay in effect."),
         ("/verification [maven]", "List results or run offline Maven verification.",
@@ -5480,6 +5577,9 @@ def next_actions(team, waiting=False, ui=True):
         return [("/permissions", "Check the blocked agent's tab."), ("/agents", "Find the job and its report.")]
     if state == "steering":
         return [("/steering", "Review the pending change and its decision.")]
+    if state == "exhausted" and packaging_retry(s):
+        return [("/recover --dry-run", "Preview an offline retry for unreadable runtime dependencies."),
+                ("/recover", "Approve cache preparation and retry QA on the same commits.")]
     if state == "exhausted":
         return [(f"/resume {max(DEFAULT_REPAIRS, s['repairs'] + 1)}", "Raise the total repair limit and resume."),
                 ("/findings", "Inspect failed checks and review priorities."),

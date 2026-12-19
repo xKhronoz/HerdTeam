@@ -12,6 +12,31 @@ import xml.etree.ElementTree as ET
 
 CENTRAL = "repo.maven.apache.org"
 TARGET = "/root/.m2/repository"
+PERMISSIONS = "runtime-readable-v1"
+
+
+def runtime_user(text):
+    """Only emit numeric identities into the generated probe, never Dockerfile expressions."""
+    user = None
+    for line in text.replace("\\\n", " ").splitlines():
+        fields = line.split()
+        if fields and fields[0].upper() == "FROM":
+            user = None
+        elif fields and fields[0].upper() == "USER":
+            user = fields[1] if len(fields) == 2 else "unresolved"
+    return user
+
+
+def probes(users):
+    result = set()
+    for user in users.values():
+        if user and re.fullmatch(r"[0-9]{1,10}(:[0-9]{1,10})?", user):
+            uid, _, gid = user.partition(":")
+            if 0 < int(uid) <= 2147483647 and int(gid or uid) <= 2147483647:
+                result.add(f"{int(uid)}:{int(gid or uid)}")
+                continue
+        result.add("65534:65534")
+    return sorted(result)
 
 
 def check(ok, message):
@@ -35,6 +60,36 @@ def mounts(text):
                   "Expected a writable shared or locked Maven cache mount.")
             result.add(cache_id)
     return sorted(result)
+
+
+def permission_failure(report, required):
+    """Recognize a measured private-cache failure, never just a missing class."""
+    rows = report.get("results")
+    if (report.get("status") != "FAIL" or report.get("blocker") or report.get("failure_category")
+            or not required or not isinstance(rows, list) or len(rows) != len(required)
+            or not all(isinstance(r, dict) and isinstance(r.get("check"), str)
+                       and type(r.get("exit")) is int and isinstance(r.get("command"), str)
+                       and r["command"] and isinstance(r.get("evidence"), str) and r["evidence"] for r in rows)
+            or sorted(r["check"] for r in rows) != sorted(required)):
+        return False
+    measured = False
+    for row in rows:
+        status, evidence = row.get("status"), row["evidence"].lower()
+        if row.get("failure_category") not in (None, "ENVIRONMENT_FAILURE"):
+            return False
+        if status == "OK" and row["exit"] == 0:
+            continue
+        if status == "BLOCKED" and "smoke" in row["command"].lower() and re.search(
+                r"noclassdeffounderror|unreadable|packaging defect", evidence):
+            continue
+        if (status != "FAIL" or not row["exit"] or "docker build" not in row["command"].lower()
+                or ".jar" not in evidence or "cache" not in evidence
+                or not re.search(r"\b(?:mode\s+)?0?[46]00\b", evidence)
+                or not re.search(r"unreadable|cannot read|not readable", evidence)
+                or not re.search(r"\buid\s*[:= ]\s*[1-9]\d*\b|non-root", evidence)):
+            return False
+        measured = True
+    return measured
 
 
 def coordinates(raw):
@@ -92,12 +147,15 @@ def prepare(env, team, info, config):
     sha = info["sha"][repo] if repo is not None else info["sha"]
     root = team.paths(team.tree)[repo]
     pom = committed(root, sha, module, "pom.xml")
-    files, images, ids = {}, {}, set()
+    files, images, ids, users = {}, {}, set(), {}
     for p in related(profiles, repo, folder):
         path = Path(p["directory"])
         raw = committed(root, sha, p, "Dockerfile")
-        files[(path / "Dockerfile").as_posix()] = p["manifests"]["Dockerfile"]
-        ids.update(mounts(raw.decode(errors="replace")))
+        name = (path / "Dockerfile").as_posix()
+        files[name] = p["manifests"]["Dockerfile"]
+        text = raw.decode(errors="replace")
+        users[name] = runtime_user(text)
+        ids.update(mounts(text))
         images.update(p["base_images"])
     check(ids and len(ids) <= 8 and module["image"] in images, "No compatible Maven cache mounts.")
     store = env.Store(team.root.parent, team.sources[repo], "maven", config)
@@ -113,9 +171,9 @@ def prepare(env, team, info, config):
           "Import the missing BOMs from a trusted cache before setup.")
     return dict(repository=repo, directory=folder.as_posix(), dockerfiles=files, mounts=sorted(ids),
                 pom=module["manifests"]["pom.xml"], images=images, builder=module["image"],
-                artifacts=len(snapshot["files"]),
+                artifacts=len(snapshot["files"]), permissions=PERMISSIONS, runtime_users=users,
                 cache=snapshot["digest"], downloads=missing,
-                namespace="herdteam-" + env.digest([store.key, folder.as_posix(), snapshot["digest"]])[:32])
+                namespace="herdteam-" + env.digest([PERMISSIONS, store.key, folder.as_posix(), snapshot["digest"]])[:32])
 
 
 def fetch(path, limit):
@@ -165,6 +223,7 @@ def download(store, plan, guard):
 
 def seed(env, store, plan, target):
     """The context is only verified artifacts and hashes. No application source is executed."""
+    check(plan.get("permissions") == PERMISSIONS and plan.get("runtime_users"), "Preview BuildKit setup again.")
     check(not plan["downloads"] and all(plan["images"].values()), "Incomplete BuildKit inputs.")
     check(target == env.pull_target(), "Docker context changed. Preview recovery again.")
     cli, host = target
@@ -174,14 +233,23 @@ def seed(env, store, plan, target):
         root = Path(tmp).resolve()
         repo = root / "repository"
         check(store.materialize(repo) == plan["cache"], "Maven snapshot changed before setup.")
+        # Only the disposable verified copy is shared with non-root container users.
+        # Keep its enclosing temporary directory private, even under a permissive umask.
+        repo.chmod(0o755)
         lines = []
         for file in sorted(repo.rglob("*")):
-            if file.is_file():
+            check(not file.is_symlink(), "Unexpected Maven cache link.")
+            if file.is_dir():
+                file.chmod(0o755)
+            else:
+                check(file.is_file(), "Unexpected Maven cache entry.")
+                file.chmod(0o644)
                 name = file.relative_to(repo).as_posix()
                 check(re.fullmatch(r"[a-zA-Z0-9_+./-]+\.(pom|jar)", name), "Unexpected Maven cache entry.")
                 lines.append(f"{env.file_hash(file)}  {name}\n")
         check(lines, "No Maven files to seed.")
         (root / "checksums").write_text("".join(lines))
+        (root / "checksums").chmod(0o644)
         # Invalidate the seed step even after builder garbage collection. Keep the mount itself reusable.
         recipe = [f"FROM {plan['builder']}", "ARG HERDTEAM_SEED"]
         for cache_id in plan["mounts"]:
@@ -190,7 +258,14 @@ def seed(env, store, plan, target):
                 opts += ",id=" + cache_id
             recipe.append(f"RUN --network=none --mount=type=bind,target=/inputs --mount={opts} "
                           f'test -n "$HERDTEAM_SEED" && cd {TARGET} && '
-                          "cp -R /inputs/repository/. . && sha256sum --quiet -c /inputs/checksums")
+                          "umask 022 && cp -R /inputs/repository/. . && sha256sum --quiet -c /inputs/checksums")
+        # Probe the same cache ID outside /root so only artifact permissions affect this test.
+        for identity in probes(plan["runtime_users"]):
+            recipe.append("USER " + identity)
+            for cache_id in plan["mounts"]:
+                recipe.append("RUN --network=none --mount=type=bind,source=checksums,target=/checksums "
+                              f"--mount=type=cache,id={cache_id},target=/probe,sharing=locked,ro "
+                              'test -n "$HERDTEAM_SEED" && cd /probe && sha256sum --quiet -c /checksums')
         args = [cli, "--host", host, "build", "--network=none", "--pull=false", "--progress=plain", "--output=type=cacheonly",
                 "--build-arg", "BUILDKIT_CACHE_MOUNT_NS=" + plan["namespace"],
                 "--build-arg", "HERDTEAM_SEED=" + secrets.token_hex(12), "-f", "-", "."]
@@ -205,11 +280,15 @@ def seed(env, store, plan, target):
         if result.returncode:
             details = (result.stderr or result.stdout or "").strip().splitlines()
             reason = " · ".join("".join(c for c in line if c.isprintable()) for line in details[-12:])
+            if "Permission denied" in reason:
+                raise ValueError("BuildKit cache unreadable. Check non-root permissions. " + reason[-1500:])
             raise ValueError("BuildKit cache preparation failed. " + reason[-1500:])
 
 
 def matches(plan, info):
     """A later repair may reuse the mount only with the same validated inputs."""
+    if plan.get("permissions") != PERMISSIONS:
+        return False
     repo = plan["repository"]
     if not any(c["repository"] == repo and c["manager"] == "maven" and c["digest"] == plan["cache"]
                for c in info["copies"]):
@@ -234,8 +313,13 @@ def launcher(location, plan, cli):
         script.write("cli=" + shlex.quote(cli) + "\n")
         script.write('if [ "$1" = build ]; then\n  shift\n')
         script.write('  unset BUILDX_BUILDER BUILDKIT_HOST\n')
-        script.write('  DOCKER_BUILDKIT=1 "$cli" build --build-arg BUILDKIT_CACHE_MOUNT_NS=' + namespace + ' "$@"\n')
+        # A cache mount namespace alone does not invalidate an existing RUN layer.
+        # Scope the build sandbox to this snapshot too. Keep the seeded mount intact.
+        script.write('  DOCKER_BUILDKIT=1 "$cli" build --build-arg BUILDKIT_CACHE_MOUNT_NS=' + namespace
+                     + ' --build-arg BUILDKIT_SANDBOX_HOSTNAME=' + namespace + ' "$@"\n')
         script.write("  printf '%s\\n' " + namespace + " > " + shlex.quote(str(location / "built")) + "\n")
+        script.write('  for arg do case "$arg" in --target|--target=*) exit 0 ;; esac; done\n')
+        script.write("  printf '%s\\n' " + namespace + " > " + shlex.quote(str(location / "final-build")) + "\n")
         script.write('else\n  exec "$cli" "$@"\nfi\n')
     wrapper.chmod(0o700)
     return "env PATH=" + shlex.quote(str(location)) + ':"$PATH"'
