@@ -8,6 +8,7 @@ on:
       - herd_environment.py
       - herd_runtime.py
       - herd_buildkit.py
+      - herd_cleanup.py
       - team.json
       - install.sh
       - tests/**
@@ -20,6 +21,7 @@ on:
       - herd_environment.py
       - herd_runtime.py
       - herd_buildkit.py
+      - herd_cleanup.py
       - team.json
       - install.sh
       - tests/**

@@ -273,6 +273,8 @@ herdteam cleanup RUN_ID
 
 For a finished run, type the ID when prompted. For an unfinished run, type `abandon RUN_ID` only if you're done with it. Cleanup removes clean worktrees and keeps the branch and run records. To continue working instead, use [resume](docs/Herdr-Team-Guide.md#inspect-resume-and-clean-up) before closing your agents.
 
+For existing and new runs, the preview lists all rounds and retries with estimated sizes. Git-ignored files are protected by default. Review them with `herdteam cleanup RUN_ID --dry-run --details`. If every ignored file can go, use `herdteam cleanup RUN_ID --include-ignored` and type the confirmation shown. Tracked edits, untracked files and unsaved detached commits still block removal. See [backup and automatic output cleanup](docs/Herdr-Team-Guide.md#ignored-files-and-backups).
+
 In the session manager, press **X** to choose a run to clean or **D** to move an entirely cleaned session to local trash. The prompt also accepts `/cleanup RUN_ID --dry-run` and `/delete --dry-run`. Deletion requires typing `delete SESSION_ID` and keeps all Git branches.
 
 ### GitHub and GitLab

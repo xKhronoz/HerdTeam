@@ -44,6 +44,9 @@ try:
     _bk_spec = importlib.util.spec_from_file_location("herd_buildkit", HERE / "herd_buildkit.py")
     buildkit = importlib.util.module_from_spec(_bk_spec)
     _bk_spec.loader.exec_module(buildkit)
+    _cleanup_spec = importlib.util.spec_from_file_location("herd_cleanup", HERE / "herd_cleanup.py")
+    worktrees = importlib.util.module_from_spec(_cleanup_spec)
+    _cleanup_spec.loader.exec_module(worktrees)
 finally:
     sys.dont_write_bytecode = _no_bytecode
 HOME = Path.home()
@@ -4324,6 +4327,7 @@ class Team:
             s.pop("repair_pause", None)
             self.checkpoint()
             session.latest = self
+        clean_verified_outputs(self)
         if self.ui:
             self.ui.show_drafts(targets)
             return
@@ -4483,6 +4487,7 @@ def check_runtime(runtime, auto, providers=PROVIDERS):
 def launch(args):
     runtime, workspace = inside()
     demo = args.cmd == "demo"
+    outputs = [str(worktrees.output_dir(value)) for value in getattr(args, "clean_output", None) or []]
     auto = getattr(args, "auto", demo)
     mode = getattr(args, "provider", None) or "mixed"
     require(not args.lead or mode in ("mixed", args.lead), "--lead conflicts with --provider.")
@@ -4559,6 +4564,8 @@ def launch(args):
                  auto=auto, demo=demo, approved=[], minutes=args.minutes, parallel=args.parallel,
                  repairs=args.repairs, security=args.security,
                  external_assurance=getattr(args, "external_assurance", False))
+    if outputs:
+        state["clean_output"] = outputs
     if multi:
         state["repositories"] = {name: project[0] for name, project in projects.items()}
     if preset or reserve is not None:
@@ -5178,13 +5185,24 @@ def watch(team):
         status(team)
 
 
-def cleanup_plan(team):
-    """Check every checkout before removing any, including work left by a paused run."""
+def cleanup_inventory(team):
+    """Collect blockers across repositories, rounds and attempts before any removal."""
     s = team.s
     require(team.root == STATE / s["id"] and team.root.resolve() == team.root, "Unexpected run directory")
-    paths = {name: {tree: None} for name, tree in team.paths(team.tree).items()}
-    if team.repositories and (team.tree.exists() or team.tree.is_symlink()):
-        check_workspace(team.tree, team.sources, partial=True)
+    paths = {name: {} for name in team.sources}
+    errors = []
+
+    def add(tree, job):
+        target = job.get("repo") if job else None
+        if team.repositories and not target and (tree.exists() or tree.is_symlink()):
+            check_workspace(tree, team.sources, partial=True)
+        for name, path in team.paths(tree, target).items():
+            paths[name][path] = job
+
+    try:
+        add(team.tree, None)
+    except (Stop, OSError) as error:
+        errors.append(str(error))
     jobs = list(all_attempts(s))
     if "preparing_job" in s:
         pending = s["preparing_job"]
@@ -5194,52 +5212,89 @@ def cleanup_plan(team):
         expected = "lead" if job["role"] == "lead" and tree.name == "lead" else key
         if job.get("attempt", 1) > 1:
             expected = f"a{job['attempt']}-{key}"
-        require(tree.parent == team.root and tree.name == expected and tree != team.tree,
-                "Unexpected checkout path")
-        if team.repositories and not job.get("repo") and (tree.exists() or tree.is_symlink()):
-            check_workspace(tree, team.sources, partial=True)
-        for name, path in team.paths(tree, job.get("repo")).items():
-            paths[name][path] = job
+        try:
+            require(tree.parent == team.root and tree.name == expected and tree != team.tree,
+                    f"Unexpected checkout path {tree}")
+            add(tree, job)
+        except (Stop, OSError) as error:
+            errors.append(str(error))
+
     plan = {}
     for name, checkouts in paths.items():
-        plan.update(cleanup_repository(team, name, checkouts))
-    return plan
+        repo = team.sources[name]
+        try:
+            listing = git(repo, "-c", "core.quotePath=false", "worktree", "list", "--porcelain")
+        except (Stop, OSError, subprocess.TimeoutExpired) as error:
+            errors.append(f"{repo}: {error}")
+            continue
+        registered = {}
+        for record in listing.split("\n\n"):
+            fields = dict(line.partition(" ")[::2] for line in record.splitlines())
+            path = Path(fields["worktree"])
+            registered[path] = fields
+            if path.is_relative_to(team.root) and path not in checkouts:
+                errors.append(f"Unexpected worktree in run directory: {path}. Inspect git worktree list.")
+        for tree, job in checkouts.items():
+            if not tree.exists() and not tree.is_symlink() and tree not in registered:
+                continue  # An interrupted cleanup can be retried.
+            try:
+                require(tree in registered and tree.resolve() == tree and tree.is_dir()
+                        and (tree / ".git").is_file() and not (tree / ".git").is_symlink()
+                        and Path(git(tree, "rev-parse", "--show-toplevel")).resolve() == tree,
+                        "Unexpected or missing worktree")
+                record = registered[tree]
+                require("locked" not in record and "prunable" not in record, "Locked or stale worktree")
+                head = record["HEAD"]
+                if job is None:
+                    require(record.get("branch") == "refs/heads/" + s["branch"], "Unexpected candidate branch")
+                    require(not s.get("candidate") or head == revision(s["candidate"], name), "HEAD changed")
+                else:
+                    require("detached" in record, "Unexpected branch")
+                    # Completed writers can have cherry-picked equivalents with different commit IDs.
+                    integrated = job.get("integrated") and head == job.get("commit")
+                    if not (s.get("candidate") and integrated):
+                        require(git(tree, "for-each-ref", "--contains", head, "--format=%(refname)", "refs/heads"),
+                                f"Unreferenced commit {head}. Save it on a local branch before cleanup.")
+                plan[tree] = worktrees.inspect(tree, repo, head)
+            except (Stop, ValueError, OSError, subprocess.TimeoutExpired) as error:
+                errors.append(f"{tree}: {error}")
+    return plan, errors
 
 
-def cleanup_repository(team, name, paths):
-    s = team.s
-    repo = team.sources[name]
-    listing = git(repo, "-c", "core.quotePath=false", "worktree", "list", "--porcelain")
-    registered = {}
-    for record in listing.split("\n\n"):
-        fields = dict(line.partition(" ")[::2] for line in record.splitlines())
-        registered[Path(fields["worktree"])] = fields
-    require(not any(p.is_relative_to(team.root) and p not in paths for p in registered),
-            "Unexpected worktree in run directory. Inspect git worktree list.")
-    plan = {}
-    for tree, job in paths.items():
-        if not tree.exists() and not tree.is_symlink() and tree not in registered:
-            continue  # An interrupted cleanup can be retried.
-        require(tree.is_dir() and tree.resolve() == tree and tree in registered
-                and Path(git(tree, "rev-parse", "--show-toplevel")).resolve() == tree,
-                f"Unexpected or missing worktree at {tree}")
-        record = registered[tree]
-        require("locked" not in record and "prunable" not in record, f"Locked or stale worktree at {tree}")
-        head = record["HEAD"]
-        if job is None:
-            require(record.get("branch") == "refs/heads/" + s["branch"], "Unexpected candidate branch")
-            require(not s.get("candidate") or head == revision(s["candidate"], name), f"HEAD changed in {tree}")
-        else:
-            require("detached" in record, f"Unexpected branch in {tree}")
-            # Completed writers can have cherry-picked equivalents with different commit IDs.
-            integrated = job.get("integrated") and head == job.get("commit")
-            if not (s.get("candidate") and integrated):
-                require(git(tree, "for-each-ref", "--contains", head, "--format=%(refname)", "refs/heads"),
-                        f"Unreferenced commit {head} in {tree}. Save it on a local branch before cleanup.")
-        require(not git(tree, "--no-optional-locks", "status", "--porcelain", "-uall", "--ignored"),
+def cleanup_plan(team, *, include_ignored=False):
+    plan, errors = cleanup_inventory(team)
+    require(not errors, "\n".join(errors))
+    for tree, item in plan.items():
+        require(not item.changes and (include_ignored or not item.ignored),
                 f"Retained changes or ignored files in {tree}")
-        plan[tree] = (repo, head)
     return plan
+
+
+def clean_verified_outputs(team):
+    """Optional housekeeping. Skip on uncertainty without invalidating a verified delivery."""
+    selected = team.s.get("clean_output")
+    if not selected or not team.s.get("candidate"):
+        return
+    try:
+        directories = {worktrees.output_dir(value) for value in selected}
+        check_agent_tabs(team, strict=True)
+        plan = cleanup_plan(team, include_ignored=True)
+        candidates = set(team.paths(team.tree).values())
+        removed = 0
+        for tree, item in plan.items():
+            if tree in candidates or not item.ignored:
+                continue
+            recheck_checkout(tree, item)
+            removed += worktrees.prune_outputs(tree, item, directories)
+        team.note(f"Removed {removed} ignored files from approved agent output directories.")
+    except (Stop, ValueError, OSError, subprocess.TimeoutExpired) as error:
+        team.note("Output cleanup stopped. " + display_text(error))
+
+
+def recheck_checkout(tree, item):
+    require(tree.resolve() == tree and git(tree, "rev-parse", "HEAD") == item.head
+            and worktrees.inspect(tree, item.repo, item.head) == item,
+            f"Checkouts changed during cleanup at {tree}. Inspect and retry.")
 
 
 def all_attempts(s):
@@ -5249,7 +5304,7 @@ def all_attempts(s):
             yield key, job
 
 
-def check_agent_tabs(team):
+def check_agent_tabs(team, *, strict=False):
     names = {j["name"] for _, j in all_attempts(team.s)}
     if not names:
         return
@@ -5272,35 +5327,64 @@ def check_agent_tabs(team):
     try:
         listing = command("herdr", "agent", "list", timeout=5)
     except (Stop, OSError, subprocess.TimeoutExpired):
+        require(not strict, "Could not confirm that Herdr agents are closed.")
         print("Could not check Herdr. Verify these agents are closed:", *sorted(names))
         return
     active = names.intersection(re.findall(r"ht-[a-f0-9]{8}-[a-z0-9-]+", listing))
     require(not active, "Close these Herdr agents before cleanup: " + ", ".join(sorted(active)))
 
 
-def cleanup(team, dry_run=False):
+def cleanup(team, dry_run=False, *, include_ignored=False, backup=False, details=False):
     s = team.s
     unfinished = not s.get("candidate")
-    plan = cleanup_plan(team)
-    if unfinished:
+    require(not (backup and include_ignored), "Run --backup separately. It never removes worktrees.")
+    plan, errors = cleanup_inventory(team)
+    ignored = any(item.ignored for item in plan.values())
+    changes = any(item.changes for item in plan.values())
+    if unfinished and not backup:
         print("This run is unfinished. Cleanup ends the run and prevents resume.")
-    print("Worktrees to remove:", *plan, sep="\n")
+    print(f"Worktrees in {team.root} · ?? untracked · !! ignored")
+    worktrees.preview(team.root, plan, details)
     print(f"Keep branch {s['branch']} and run records in {team.root}")
-    if unfinished or team.runtime == "gui":
-        check_agent_tabs(team)
+    if changes and not backup:
+        print("Blocked by tracked or untracked changes. Save them first. Use --backup for a private copy.")
+    if ignored:
+        if backup:
+            print("Backup includes ignored files, which may contain private data.")
+        elif include_ignored:
+            print("Removal includes ALL listed ignored files. These may include secrets and local settings.")
+        else:
+            print(f"Ignored files protected. Inspect with herdteam cleanup {s['id']} --dry-run --details")
+            print(f"Only if all are disposable, use herdteam cleanup {s['id']} --include-ignored")
+    if unfinished or team.runtime == "gui" or ignored or backup:
+        try:
+            check_agent_tabs(team)
+        except (Stop, OSError, subprocess.TimeoutExpired) as error:
+            errors.append(str(error))
+    require(not errors, "\n".join(map(display_text, errors)))
     if dry_run:
-        print("Preview only. No worktrees removed.")
+        print("Preview only. No worktrees removed or backed up.")
         return
-    confirmation = ("abandon " if unfinished else "") + s["id"]
+    if backup:
+        require(changes or ignored, "No local files or changes to back up.")
+        require(input(f"Type 'backup {s['id']}' to continue: ").strip() == "backup " + s["id"], "Cancelled.")
+        current, errors = cleanup_inventory(team)
+        require(not errors and current == plan, "Checkouts changed during confirmation. Retry backup.")
+        print("Private backup saved at", worktrees.backup(team.root, plan))
+        return
+    require(not changes and (not ignored or include_ignored), "Retained changes or ignored files. See preview above.")
+    confirmation = ("abandon " if unfinished else "") + s["id"] + (" ignored" if ignored else "")
     require(input(f"Close the run's agent tabs, then type '{confirmation}' to continue: ").strip()
             == confirmation, "Cancelled. No worktrees removed.")
-    require(cleanup_plan(team) == plan, "Checkouts changed during confirmation. Run cleanup again.")
-    if team.runtime == "gui":
+    require(cleanup_plan(team, include_ignored=include_ignored) == plan,
+            "Checkouts changed during confirmation. Run cleanup again.")
+    if team.runtime == "gui" or unfinished or ignored:
         check_agent_tabs(team)
     s["cleanup_started"] = True
     team.checkpoint()
-    for tree, (repo, _) in plan.items():
-        git(repo, "worktree", "remove", str(tree))
+    for tree, item in plan.items():
+        recheck_checkout(tree, item)
+        git(item.repo, "worktree", "remove", str(tree))
     if team.repositories:
         for directory in {tree.parent for tree in plan if tree.parent != team.root}:
             if directory.exists():
@@ -5312,7 +5396,7 @@ def cleanup(team, dry_run=False):
     print(f"Kept {s['branch']} and {team.root}")
 
 
-def cleanup_run(rid, dry_run=False):
+def cleanup_run(rid, dry_run=False, **options):
     # Always target the exact run, including when the first run is historical.
     with locked_session(rid) as locked, contextlib.ExitStack() as stack:
         target = existing(rid)
@@ -5322,11 +5406,18 @@ def cleanup_run(rid, dry_run=False):
         if rid not in {locked.id, locked.ids[-1]}:
             stack.enter_context(supervisor_lock(target.root))
         if rid == locked.ids[-1]:
-            current, data = stack.enter_context(controls(rid, rid))
-            require(dry_run or not (pending(data) or proposal(data)),
-                    "Finish or cancel pending tasks and resolve active steering before cleanup.")
-            current.latest = target
-        cleanup(target, dry_run=dry_run)
+            if dry_run or options.get("backup"):
+                # Preview and backup must not reconcile stale control records on disk.
+                data = read_controls(target)
+                reconcile(target, data)
+            else:
+                current, data = stack.enter_context(controls(rid, rid))
+                current.latest = target
+            if pending(data) or proposal(data):
+                message = "Finish or cancel pending tasks and resolve active steering before cleanup."
+                require(dry_run or options.get("backup"), message)
+                print(message)
+        cleanup(target, dry_run=dry_run, **options)
 
 
 def delete_session(sid, dry_run=False):
@@ -5368,13 +5459,15 @@ def delete_session(sid, dry_run=False):
 
 def cleanup_prompt(session, arg):
     args = arg.split()
-    dry = "--dry-run" in args
-    if dry:
-        args.remove("--dry-run")
-    require(len(args) <= 1, "Use /cleanup [RUN_ID] [--dry-run].")
+    options = {}
+    for flag in ("--dry-run", "--details", "--backup", "--include-ignored"):
+        if flag in args:
+            options[flag[2:].replace("-", "_")] = True
+            args.remove(flag)
+    require(len(args) <= 1, "Use /help cleanup for flags.")
     rid = args[0] if args else session.ids[-1]
     require(rid in session.ids, "Choose a run from this session's history.")
-    cleanup_run(rid, dry)
+    cleanup_run(rid, **options)
 
 
 def manage_installation(args):
@@ -5732,7 +5825,9 @@ HELP_TOPICS = {
     "cleanup": ("Preview cleanup or move records to trash", [
         ("/cleanup [RUN_ID] [--dry-run]", "Remove clean worktrees. Keep branches and logs.",
          "Preview with /cleanup --dry-run. Defaults to the latest run. Confirm with the run ID "
-         "or 'abandon RUN_ID' for unfinished work. Cleanup prevents resume."),
+         "or 'abandon RUN_ID' for unfinished work. Cleanup prevents resume. "
+         "Add --details to list every ignored path. Use --backup separately for a private copy. "
+         "Use --include-ignored only to discard all ignored files. Type the extra word 'ignored' when prompted."),
         ("/delete [--dry-run]", "Move a fully cleaned session to local trash.",
          "Preview with /delete --dry-run. Clean every run first, then confirm with 'delete SESSION_ID'. "
          "Git branches are kept."),
@@ -6766,7 +6861,8 @@ def home():
                 elif key == "x":
                     current = Session(sid)
                     current.history()
-                    choice = input(f"Run ID to clean [{current.ids[-1]}] > ").strip()
+                    print("Options  --dry-run  --details  --backup  --include-ignored")
+                    choice = input(f"Run ID and options [{current.ids[-1]}] > ").strip()
                     cleanup_prompt(current, choice)
                     input("Enter to return ")
                 elif key == "d":
@@ -6837,6 +6933,8 @@ def main(argv=None):
     for action in (diag, demo, run):
         action.add_argument("--lead", choices=("codex", "agy"), help="Select a coordinator for this run")
     run.add_argument("prompt", nargs="?", help="Free text. Omit to discuss the task in the lead tab.")
+    run.add_argument("--clean-output", action="append", metavar="DIR",
+                     help="After verified delivery remove ignored files under this relative directory in closed agent worktrees. Repeatable.")
     run.add_argument("--repo", action="append", metavar="NAME",
                      help="Select a direct child Git repository. Repeat to limit a workspace run.")
     run.add_argument("--issue-repo", metavar="NAME", help="Selected repository owning --issue in a workspace")
@@ -6874,8 +6972,11 @@ def main(argv=None):
     view.add_argument("--plain", action="store_true", help="List all rounds, commits and paths as plain text")
     for action in (run, demo, resume, follow, console):
         action.add_argument("--plain", action="store_true", help="Print the event log instead of a live dashboard")
-    remove = cmds.add_parser("cleanup", help="Remove clean worktrees, keeping the branch and run records")
+    remove = cmds.add_parser("cleanup", allow_abbrev=False, help="Remove clean worktrees, keeping the branch and run records")
     remove.add_argument("id")
+    remove.add_argument("--details", action="store_true", help="List every ignored file in the preview")
+    remove.add_argument("--include-ignored", action="store_true", help="Confirm removal including ignored files")
+    remove.add_argument("--backup", action="store_true", help="Save private copies of local changes without cleanup")
     remove.add_argument("--dry-run", action="store_true", help="Inspect worktrees without removing them")
     delete = cmds.add_parser("delete", help="Move a cleaned session and all run records to local trash")
     delete.add_argument("id")
@@ -7033,7 +7134,8 @@ def main(argv=None):
     elif args.cmd == "open":
         session_console(session.id, ui)
     elif args.cmd == "cleanup":
-        cleanup_run(args.id, args.dry_run)
+        cleanup_run(args.id, args.dry_run, include_ignored=args.include_ignored,
+                    backup=args.backup, details=args.details)
     elif args.cmd == "status":
         if args.run:
             require(args.run in session.ids, "Run does not belong to this session.")

@@ -891,6 +891,23 @@ The preview lists the worktrees and retained branch. Cleanup checks for an activ
 
 Any other answer cancels. A demo's original sample repository remains in the `demos` directory. Cleanup never deletes the source repository or the feature branch.
 
+### Ignored files and backups
+
+Cleanup checks the candidate and every recorded agent checkout, including retries and earlier repair rounds. The summary shows logical file sizes, including tracked files. Actual disk space recovered can differ because of shared storage, links, compression and separate dependency caches.
+
+| Command | What it does |
+| --- | --- |
+| `herdteam cleanup RUN_ID --dry-run` | Group ignored files by top-level path, list changes and show blockers across repositories. |
+| `herdteam cleanup RUN_ID --dry-run --details` | List each ignored file. Git marks ignored files with `!!` and untracked files with `??`. |
+| `herdteam cleanup RUN_ID --backup` | Type `backup RUN_ID` to save private copies without removing any worktrees. |
+| `herdteam cleanup RUN_ID --include-ignored` | Remove worktrees including **all** ignored files after confirmation. Type `RUN_ID ignored` or `abandon RUN_ID ignored` for unfinished work. |
+
+The same options work with `/cleanup` or the **X** prompt. These commands work with existing run records. Review ignored files closely. Git can ignore private settings, local databases and credentials alongside build output. Move anything valuable out of the worktrees first. Cleanup checks again after confirmation. Tracked changes, untracked files, nested repositories, locked worktrees and unsaved detached commits still block removal.
+
+Backups go into a new private `backup-RUN_ID-*` directory beside the run. Keep it private because it includes ignored files. Each changed checkout has its original repository and revision in `head.json`, staged and unstaged binary-capable patches, and any extra files under `files/`. To restore, start with a clean checkout at that revision. Apply nonempty patches in order with `git apply --index staged.patch` then `git apply unstaged.patch` using the paths in the backup. Review extra files before copying them back. Resolve index conflicts and move untracked or ignored symlinks aside before backing up.
+
+For a new run you can explicitly designate disposable output directories, for example `herdteam run --clean-output build --clean-output ui/dist "Update the dashboard"`. Each path is literal and relative to each repository root. Choose directories that contain only disposable output across the selected projects. After verified delivery, HerdTeam checks for closed agents and removes only ignored regular files under those paths in agent worktrees. It leaves the candidate, source repositories and symlinks alone. If agents are still open, their state cannot be checked or a checkout is unsafe, inspect the preview and clean up manually later. This option is off by default and applies only to that run.
+
 If cleanup stops, inspect the named worktree with `git -C "/path/to/worktree" status --ignored`. Preserve any edits, untracked files and ignored build outputs you need. For a detached commit that has no local branch, create a branch at that commit before retrying, for example `git -C "/path/to/worktree" branch saved-work HEAD`. If cleanup was interrupted after removing some worktrees, rerun the same cleanup command to finish.
 
 Older versions report “Retaining unfinished worktrees” even when the checkouts are clean. Run `herdteam upgrade`, then preview the same run ID again.
